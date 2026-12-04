@@ -167,7 +167,7 @@ internal static class PieceMaterialReplacer
 		{
 			foreach (var (keyword, property) in PieceFeatureToggles)
 			{
-				SetKeyword(replacement, keyword, source.HasProperty(property) && source.GetFloat(property) > 0.5f);
+				SetKeyword(replacement, keyword, IsToggleOn(source, property));
 			}
 
 			SetTriplanarKeyword(replacement);
@@ -220,6 +220,16 @@ internal static class PieceMaterialReplacer
 			shader == PieceShaderBundle.VegetationShader ||
 			shader == PieceShaderBundle.CreatureShader ||
 			shader == PieceShaderBundle.StandardShader;
+	}
+
+	private static bool IsToggleOn(Material material, string property)
+	{
+		if (material.HasInteger(property))
+		{
+			return material.GetInteger(property) != 0;
+		}
+
+		return material.HasFloat(property) && material.GetFloat(property) > 0.5f;
 	}
 
 	private static void SetTriplanarKeyword(Material material)
