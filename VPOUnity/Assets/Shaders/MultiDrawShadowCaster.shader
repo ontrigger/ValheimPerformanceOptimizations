@@ -30,8 +30,8 @@ Shader "Hidden/VPO/MultiDrawShadowCaster"
 			#include "ValheimShaderCommon.cginc"
 			#include "Assets/IndirectRendering/Shaders/VPOMultiDraw.cginc"
 
-			// Batch parameters: ripple distance, ripple frequency, and 1 to offset
-			// the ripple's phase by position as VPO/Piece does.
+			// Batch parameters: ripple distance, ripple frequency, and the ripple's
+			// vertical scale (0.4 for VPO/Piece, 1 for VPO/StaticRock).
 			float4 vert(uint vertexID : SV_VertexID, VPO_MULTI_DRAW_VISIBLE_INDEX(visibleIndex)) : SV_POSITION
 			{
 				VPOMultiDrawVertex vertex = VPOLoadMultiDrawVertex(vertexID, visibleIndex);
@@ -40,8 +40,7 @@ Shader "Hidden/VPO/MultiDrawShadowCaster"
 				// UnityClipSpaceShadowCasterPos with this instance's matrices.
 				float4 worldPosition = mul(vertex.objectToWorld, float4(vertex.position, 1.0));
 				// The material shaders displace in object space by the inverse of this.
-				float randomPhase = parameters.z * ValheimHash21(worldPosition.xz + worldPosition.zy);
-				worldPosition.xyz += ValheimRipple(worldPosition.xyz + randomPhase, parameters.y, parameters.x);
+				worldPosition.xyz += ValheimRipple(worldPosition.xyz, parameters.y, parameters.x) * float3(1.0, parameters.z, 1.0);
 				if (unity_LightShadowBias.z != 0.0)
 				{
 					float3 worldNormal = normalize(mul(vertex.normal, vertex.worldToObject));

@@ -28,12 +28,12 @@ internal static class MultiDrawCasters
 		if (shader == PieceShaderBundle.Shader)
 		{
 			cull = material.GetFloat(CullId);
-			// VPO/Piece offsets the ripple's phase by position.
-			batchParameters = new Vector4(material.GetFloat(RippleDistanceId), material.GetFloat(RippleFrequencyId), 1f, 0f);
+			// VPO/Piece scales the ripple's height by 0.4.
+			batchParameters = new Vector4(material.GetFloat(RippleDistanceId), material.GetFloat(RippleFrequencyId), 0.4f, 0f);
 		}
 		else if (shader == PieceShaderBundle.StaticRockShader)
 		{
-			batchParameters = new Vector4(material.GetFloat(RippleDistanceId), material.GetFloat(RippleFrequencyId), 0f, 0f);
+			batchParameters = new Vector4(material.GetFloat(RippleDistanceId), material.GetFloat(RippleFrequencyId), 1f, 0f);
 		}
 		else if (shader != PieceShaderBundle.StandardShader)
 		{

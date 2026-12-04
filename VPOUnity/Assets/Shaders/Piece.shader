@@ -94,6 +94,7 @@ Shader "VPO/Piece"
 		sampler2D _BumpMap;
 
 		float4 _MainTex_ST;
+		float4 _MainTex_TexelSize;
 		float4 _Color;
 		float4 _EmissionColor;
 		float4 _MetalColor;
@@ -113,8 +114,10 @@ Shader "VPO/Piece"
 
 		struct Input
 		{
-			// Mesh UV with _MainTex_ST and the UV offset applied.
-			float2 vpoUV;
+			// xy: mesh UV with _MainTex_ST and the UV offset applied, zw: the UV offset.
+			float4 vpoUV;
+			// Ashlands wear position: world, or local for moveable objects.
+			float3 vpoWearPosition;
 			float3 worldPos;
 			float3 worldNormal;
 			#if defined(_VPO_TRIPLANAR_LOCAL)
@@ -139,13 +142,24 @@ Shader "VPO/Piece"
 			UNITY_SETUP_INSTANCE_ID(vertex);
 			UNITY_INITIALIZE_OUTPUT(Input, output);
 			float3 worldPosition = mul(unity_ObjectToWorld, vertex.vertex).xyz;
-			float randomPhase = ValheimHash21(worldPosition.xz + worldPosition.zy);
 			[branch]
 			if (_RippleDistance != 0.0)
 			{
-				float3 displacement = ValheimRipple(worldPosition + randomPhase, _RippleFreq, _RippleDistance);
+				float3 displacement = ValheimRipple(worldPosition, _RippleFreq, _RippleDistance);
+				displacement.y *= 0.4;
 				vertex.vertex.xyz += mul((float3x3)unity_WorldToObject, displacement);
 			}
+			output.vpoWearPosition = _MoveableObject != 0.0 ? vertex.vertex.xyz : mul(unity_ObjectToWorld, vertex.vertex).xyz;
+
+			#if defined(VPO_TRIPLANAR)
+				// Vanilla replaces the mesh tangent with the world X axis, or world Y
+				// where the normal faces mostly along X, both in object space.
+				float3 axisNormal = abs(normalize(mul((float3x3)unity_ObjectToWorld, vertex.normal)));
+				bool alongX = axisNormal.y < axisNormal.x && axisNormal.z < axisNormal.x;
+				bool alongY = axisNormal.x < axisNormal.y && axisNormal.z < axisNormal.y;
+				float3 tangent = !alongY && alongX ? unity_WorldToObject._m01_m11_m21 : unity_WorldToObject._m00_m10_m20;
+				vertex.tangent = float4(normalize(tangent), 1.0);
+			#endif
 
 			#if defined(_VPO_TRIPLANAR_LOCAL)
 				// Vanilla scales local positions by the object scale so local
@@ -158,11 +172,11 @@ Shader "VPO/Piece"
 				output.triplanarNormal = mul((float3x3)unity_WorldToObject, UnityObjectToWorldNormal(vertex.normal));
 			#endif
 
+			// Value noise tints per vertex, or per object from its origin.
+			float3 noisePosition = _VALUENOISEVERTEX_ON ? worldPosition : unity_ObjectToWorld._m03_m13_m23;
+			float valueNoise = ValheimHash21(noisePosition.xy + noisePosition.zz);
 			float4 vertexColor = vertex.color;
-			if (_VALUENOISEVERTEX_ON)
-			{
-				vertexColor.rgb *= lerp(1.0 - 0.5 * _ValueNoise, 1.0 + 0.5 * _ValueNoise, randomPhase);
-			}
+			vertexColor.rgb *= 1.0 + _ValueNoise * (valueNoise - 0.5);
 
 			float4 color = _Color;
 			float3 emissionColor = _EmissionColor.rgb;
@@ -192,7 +206,7 @@ Shader "VPO/Piece"
 			#endif
 			// Instance values are constant across the triangle, so folding them
 			// into the interpolants is exact.
-			output.vpoUV = TRANSFORM_TEX(vertex.texcoord.xy, _MainTex) + uvOffset;
+			output.vpoUV = float4(TRANSFORM_TEX(vertex.texcoord.xy, _MainTex) + uvOffset, uvOffset);
 			output.vpoColor = color * vertexColor;
 			output.vpoEmission = float4(emissionColor, takingAshlandsDamage);
 		}
@@ -205,11 +219,13 @@ Shader "VPO/Piece"
 				float3 geometricNormal = normalize(WorldNormalVector(input, float3(0, 0, 1)));
 			#endif
 			// Samples inside dynamic branches take these explicit gradients.
-			float2 uv = input.vpoUV;
+			float2 uv = input.vpoUV.xy;
 			float2 uvDdx = ddx(uv);
 			float2 uvDdy = ddy(uv);
 			float3 positionDdx = ddx(input.worldPos);
 			float3 positionDdy = ddy(input.worldPos);
+			float3 wearPositionDdx = ddx(input.vpoWearPosition);
+			float3 wearPositionDdy = ddy(input.vpoWearPosition);
 
 			#if defined(VPO_TRIPLANAR)
 				#if defined(_VPO_TRIPLANAR_LOCAL)
@@ -217,7 +233,12 @@ Shader "VPO/Piece"
 					float3 triplanarNormal = normalize(input.triplanarNormal);
 				#else
 					float3 triplanarPosition = input.worldPos;
-					float3 triplanarNormal = geometricNormal;
+					// Vanilla blends by the interpolated normal, unnormalized.
+					#if defined(UNITY_PASS_SHADOWCASTER)
+						float3 triplanarNormal = input.worldNormal;
+					#else
+						float3 triplanarNormal = WorldNormalVector(input, float3(0, 0, 1));
+					#endif
 				#endif
 				// Vanilla offsets the mesh UVs only; triplanar samples ignore _UVOffset.
 				float2 uvX, uvY, uvZ, blend;
@@ -298,7 +319,16 @@ Shader "VPO/Piece"
 			[branch]
 			if (input.vpoEmission.a > 0.5)
 			{
-				float wear = ValheimAshlandsWearGrad(input.worldPos, geometricNormal, positionDdx, positionDdy);
+				float2 uvOffset = input.vpoUV.zw;
+				float wear = ValheimAshlandsWearGrad(
+					input.vpoWearPosition,
+					wearPositionDdx,
+					wearPositionDdy,
+					uv - uvOffset,
+					uvOffset,
+					uvDdx,
+					uvDdy,
+					_MainTex_TexelSize);
 				emissionColor = lerp(emissionColor, float3(3.0, 0.4, 0.0), wear);
 			}
 			output.Emission += emissionColor;

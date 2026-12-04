@@ -22,9 +22,7 @@ inline float ValheimHash21(float2 value)
 inline float3 ValheimRipple(float3 worldPosition, float frequency, float distance)
 {
 	float3 phase = (worldPosition.yzx + worldPosition.zxy) * frequency;
-	float3 wave = sin(phase) * cos(phase * float3(0.568562, 0.457431, 0.642344));
-	wave.y *= 0.4;
-	return wave * distance;
+	return sin(phase) * sin(phase.xyx * float3(0.568562, 0.457431, 0.642344)) * distance;
 }
 
 inline float3 ValheimTriplanarWeights(float3 worldNormal)
@@ -132,23 +130,44 @@ inline float3 ValheimSnowGlint(float3 worldPosition, float3 worldNormal, float3 
 	return radius * facing * twinkle * _SnowGlintStrength * 0.5;
 }
 
-// Takes ddx/ddy(worldPosition) so it can run inside dynamic branches.
-inline float ValheimAshlandsWearGrad(
-	float3 worldPosition,
-	float3 worldNormal,
+inline float3 ValheimTexelSnappedPosition(
+	float3 position,
 	float3 positionDdx,
-	float3 positionDdy)
+	float3 positionDdy,
+	float2 uv,
+	float2 uvDdx,
+	float2 uvDdy,
+	float4 texelSize)
 {
-	float3 p0 = worldPosition * 0.5 + positionDdx;
-	float3 p1 = worldPosition * 0.5 + positionDdy + float3(0.01, -0.154, 0.01053) * _Time.y;
-	float wear = tex3Dlod(_AshlandsWearTexture, float4(p0, 0)).r;
-	wear *= tex3Dlod(_AshlandsWearTexture, float4(p1, 0)).g;
-	return wear * saturate(worldNormal.y * 3.0 + 0.4);
+	float2 uvToCentre = floor(uv * texelSize.zw) / texelSize.zw + texelSize.xy * 0.5 - uv;
+	float determinant = uvDdx.x * uvDdy.y - uvDdx.y * uvDdy.x;
+	float2 screenOffset = float2(
+		uvDdy.y * uvToCentre.x - uvDdy.x * uvToCentre.y,
+		uvDdx.x * uvToCentre.y - uvDdx.y * uvToCentre.x) / determinant;
+	return position + clamp(positionDdx * screenOffset.x + positionDdy * screenOffset.y, -1.0, 1.0);
 }
 
-inline float ValheimAshlandsWear(float3 worldPosition, float3 worldNormal)
+inline float ValheimAshlandsWearGrad(
+	float3 position,
+	float3 positionDdx,
+	float3 positionDdy,
+	float2 uv,
+	float2 uvOffset,
+	float2 uvDdx,
+	float2 uvDdy,
+	float4 texelSize)
 {
-	return ValheimAshlandsWearGrad(worldPosition, worldNormal, ddx(worldPosition), ddy(worldPosition));
+	float3 p0 = ValheimTexelSnappedPosition(
+		position * 0.5, positionDdx * 0.5, positionDdy * 0.5, uv, uvDdx, uvDdy, texelSize);
+	float3 p1 = ValheimTexelSnappedPosition(
+		position + float3(0.01, -0.154, 0.01053) * _Time.y,
+		positionDdx,
+		positionDdy,
+		uv + uvOffset,
+		uvDdx,
+		uvDdy,
+		texelSize);
+	return tex3Dlod(_AshlandsWearTexture, float4(p0, 0)).r * tex3Dlod(_AshlandsWearTexture, float4(p1, 0)).g;
 }
 
 #endif
