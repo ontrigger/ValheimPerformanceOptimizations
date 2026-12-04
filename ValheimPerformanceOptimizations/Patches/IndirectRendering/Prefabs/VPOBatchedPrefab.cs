@@ -27,6 +27,7 @@ internal sealed class VPOBatchedPrefab : MonoBehaviour
 	private bool childBlockFallback;
 	// Placement ghosts and objects without a valid ZDO are drawn by Unity.
 	private bool viewFallback;
+	private bool vanillaMaterials;
 	private int overrideIndex;
 	private VPOIndirectInstanceOverride @override;
 
@@ -159,6 +160,7 @@ internal sealed class VPOBatchedPrefab : MonoBehaviour
 
 	private void UpdateRenderingPath()
 	{
+		SetVanillaMaterials(!IndirectRendererPatches.Enabled.Value);
 		if (!enabled || propertyFallback || childBlockFallback || viewFallback ||
 		    !IndirectRendererPatches.Enabled.Value)
 		{
@@ -167,6 +169,17 @@ internal sealed class VPOBatchedPrefab : MonoBehaviour
 		else
 		{
 			ResumeIndirectRendering();
+		}
+	}
+
+	private void SetVanillaMaterials(bool vanilla)
+	{
+		if (vanillaMaterials == vanilla) { return; }
+
+		vanillaMaterials = vanilla;
+		foreach (var renderer in toggledRenderers)
+		{
+			PieceMaterialReplacer.SetVanillaMaterials(renderer, vanilla);
 		}
 	}
 

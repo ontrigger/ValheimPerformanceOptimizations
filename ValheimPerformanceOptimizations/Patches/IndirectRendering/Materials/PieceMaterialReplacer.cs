@@ -17,12 +17,11 @@ internal static class PieceMaterialReplacer
 	private const string TriplanarWorldKeyword = "_VPO_TRIPLANAR_WORLD";
 	private const string TriplanarLocalKeyword = "_VPO_TRIPLANAR_LOCAL";
 	private const string AlphaTestKeyword = "_VPO_ALPHATEST";
-	private const string AddRainKeyword = "_ADDRAIN_ON";
-	private const string AddRainProperty = "_AddRain";
 
 	// Kept across ZNetScene reloads: patched prefabs keep these replacements, so
 	// location copies registered later must resolve to the same batch definitions.
 	private static readonly Dictionary<Material, Material> ReplacementByMaterial = new();
+	private static readonly Dictionary<Material, Material> VanillaByReplacement = new();
 
 	// Vanilla materials whose albedo stores alpha but never drops below the
 	// cutoff.
@@ -43,9 +42,10 @@ internal static class PieceMaterialReplacer
 
 	private static HashSet<string> _opaqueAlphaMaterialNames;
 
-	private static readonly string[] PieceFeatureKeywords =
+	private static readonly (string Keyword, string Property)[] PieceFeatureToggles =
 	{
-		"_TWOSIDEDNORMALS_ON", "_VALUENOISEVERTEX_ON", "_ADDRAIN_ON", "_ADDSNOW_ON",
+		("_TWOSIDEDNORMALS_ON", "_TwoSidedNormals"), ("_VALUENOISEVERTEX_ON", "_ValueNoiseVertex"),
+		("_ADDRAIN_ON", "_AddRain"), ("_ADDSNOW_ON", "_AddSnow"),
 	};
 
 	private static readonly string[] StaticRockFeatureKeywords = { "_FRESNEL_ON", "_ADDSNOW_ON", "_ADDRAIN_ON", };
@@ -156,24 +156,48 @@ internal static class PieceMaterialReplacer
 
 			SetKeyword(replacement, AlphaTestKeyword, !IsOpaqueAlpha(source) && NeedsAlphaTest(replacement));
 		}
-		else
+		else if (shader == PieceShaderBundle.StaticRockShader)
 		{
-			var isStaticRock = shader == PieceShaderBundle.StaticRockShader;
-			foreach (var keyword in isStaticRock ? StaticRockFeatureKeywords : PieceFeatureKeywords)
+			foreach (var keyword in StaticRockFeatureKeywords)
 			{
 				SetKeyword(replacement, keyword, source.IsKeywordEnabled(keyword));
 			}
-
-			if (!isStaticRock)
+		}
+		else
+		{
+			foreach (var (keyword, property) in PieceFeatureToggles)
 			{
-				SetKeyword(replacement, AddRainKeyword, source.GetFloat(AddRainProperty) > 0.5f);
-				SetTriplanarKeyword(replacement);
-				SetKeyword(replacement, AlphaTestKeyword, !IsOpaqueAlpha(source) && NeedsAlphaTest(replacement));
+				SetKeyword(replacement, keyword, source.HasProperty(property) && source.GetFloat(property) > 0.5f);
 			}
+
+			SetTriplanarKeyword(replacement);
+			SetKeyword(replacement, AlphaTestKeyword, !IsOpaqueAlpha(source) && NeedsAlphaTest(replacement));
 		}
 
 		ReplacementByMaterial.Add(source, replacement);
+		VanillaByReplacement[replacement] = source;
 		return true;
+	}
+
+	internal static void SetVanillaMaterials(MeshRenderer renderer, bool vanilla)
+	{
+		var lookup = vanilla ? VanillaByReplacement : ReplacementByMaterial;
+		var materials = renderer.sharedMaterials;
+		var changed = false;
+		for (var index = 0; index < materials.Length; index += 1)
+		{
+			var material = materials[index];
+			if (material && lookup.TryGetValue(material, out var swapped) && swapped)
+			{
+				materials[index] = swapped;
+				changed = true;
+			}
+		}
+
+		if (changed)
+		{
+			renderer.sharedMaterials = materials;
+		}
 	}
 
 	private static Shader GetReplacementShader(string vanillaShaderName)
