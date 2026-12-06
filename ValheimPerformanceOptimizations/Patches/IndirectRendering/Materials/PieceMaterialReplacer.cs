@@ -30,15 +30,21 @@ internal static class PieceMaterialReplacer
 		"Bench_Worn_Mat, BlastFurnace_mat, BlastFurnace_Broken_mat, bonfire_Unfueled_mat, Chair_Mat, " +
 		"Chair_worn_Mat, DarkWood_mat, DarkWood_worn_mat, DarkWood_rotated_mat, DragonBed_Mat, " +
 		"DragonBed_worn_Mat, fi_village_kitchen_cauldron, Forge_mat, ForgeWorn, Grill_mat, Ironbeam_mat, " +
-		"JulKlapp_mat, JulKlapp_2_mat, LogBench_mat, LogBenchWorn_mat, logwall, logwall_worn, logwall_broken, " +
-		"logwall_67_mat, logwall_67_worn_mat, logwall_67_broken_mat, morkhallafurniture_mat, raft_log, " +
-		"raft_log_Worn, raft_log_Broken, RavenThrone_Mat, RavenThrone_Worn_Mat, RoofShingles, RoofShingles_worn, " +
-		"roundlog_new, roundlog_worn, roundlog_broken, smallboat, SpinningWheel_mat, SpinningWheel_worn, " +
-		"Table_Mat, Table_Worn_Mat, Table_oak_mat, Table_oak_worn_mat, Tanningrack_mat, Workbench_mat, " +
-		"WorkbenchWorn_mat, FrozenGD_mat, GoblinBrute_mat, greydwarf, seagal, SerpentFleshCooked, " +
-		"ShipTent2beam_mat, Bark3-2Snow, birch_bark, Bush01_wood, Bush02_wood, Firetree_log, frostwood_mat, " +
-		"frostwood_worn_mat, hugeroot, onion_stalk, onion_stalk_unhealthy, ShipTent_mat, ShipTent2_mat, " +
-		"Shoot_Stump_mat, Shoot_Trunk_mat, Stump_tip_snow, StumpHut_mat, swamptree1_bark, swamptree_stump, trunk";
+		"JulKlapp_mat, JulKlapp_2_mat, LogBench_mat, LogBenchWorn_mat, logwall, logwall_worn, " +
+		"logwall_broken, logwall_67_mat, logwall_67_worn_mat, logwall_67_broken_mat, morkhallafurniture_mat, " +
+		"raft_log, raft_log_Worn, raft_log_Broken, RavenThrone_Mat, RavenThrone_Worn_Mat, RoofShingles, " +
+		"RoofShingles_worn, roundlog_new, roundlog_worn, roundlog_broken, smallboat, SpinningWheel_mat, " +
+		"SpinningWheel_worn, Table_Mat, Table_Worn_Mat, Table_oak_mat, Table_oak_worn_mat, Tanningrack_mat, " +
+		"Workbench_mat, WorkbenchWorn_mat, FrozenGD_mat, GoblinBrute_mat, greydwarf, seagal, " +
+		"SerpentFleshCooked, ShipTent2beam_mat, Bark3-2Snow, birch_bark, Bush01_wood, Bush02_wood, " +
+		"Firetree_log, frostwood_mat, frostwood_worn_mat, hugeroot, onion_stalk, onion_stalk_unhealthy, " +
+		"ShipTent_mat, ShipTent2_mat, Shoot_Stump_mat, Shoot_Trunk_mat, Stump_tip_snow, StumpHut_mat, " +
+		"swamptree1_bark, swamptree_stump, trunk, Brazier_Mat, Deer 2, DraugrPile_mat, " +
+		"DvergrCurtainBannerWood_mat, GDSpawner_mat, MistlandsMushrooms_balls, " +
+		"MistlandsMushrooms_balls_unhealthy, MistlandsMushrooms_item, MistlandsMushrooms_magecap, " +
+		"MistlandsMushrooms_magecap_baby, MistlandsMushrooms_magecap_unhealthy, barrelplayer_mat, " +
+		"beech_bark_small, blackmarble_mat_TW, blackmarbleeitrinfused_mat_TW, braded_box, " +
+		"frostwood_stack_mat, loom_mat, smoker_mat";
 
 	private static HashSet<string> _opaqueAlphaMaterialNames;
 

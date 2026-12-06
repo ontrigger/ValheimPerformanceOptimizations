@@ -116,13 +116,17 @@ public sealed partial class IndirectRenderer
 			var runtimeBatch = runtimeBatches[movedInstance.BatchIndex];
 			var boundsMinimum = movedInstance.BoundsCenter - movedInstance.BoundsExtents;
 			var boundsMaximum = movedInstance.BoundsCenter + movedInstance.BoundsExtents;
-			batchCells.Move(
-				runtimeBatch.Index,
-				movedInstance.PreviousPosition,
-				objectToWorld.c3.xyz,
-				boundsMinimum,
-				boundsMaximum,
-				new float4(objectToWorld.c0.w, objectToWorld.c1.w, objectToWorld.c2.w, objectToWorld.c3.w));
+			if (batchCells.TryMove(
+				    runtimeBatch.Index,
+				    movedInstance.PreviousPosition,
+				    objectToWorld.c3.xyz,
+				    boundsMinimum,
+				    boundsMaximum,
+				    new float4(objectToWorld.c0.w, objectToWorld.c1.w, objectToWorld.c2.w, objectToWorld.c3.w)))
+			{
+				NoteLocalShadowCasterChange(runtimeBatch, boundsMinimum, boundsMaximum);
+			}
+
 			GrowWorldBounds(runtimeBatch, boundsMinimum, boundsMaximum);
 			var data = new IndirectInstanceData
 			{

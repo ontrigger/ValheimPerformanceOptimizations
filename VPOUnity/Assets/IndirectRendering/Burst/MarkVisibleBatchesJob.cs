@@ -1,3 +1,4 @@
+using System;
 using System.Runtime.InteropServices;
 using Unity.Burst;
 using Unity.Collections;
@@ -29,6 +30,14 @@ namespace IndirectRendering.Burst
 		public float3 BoundsMaximum;
 	}
 
+	[Flags]
+	public enum BatchCullFlags : byte
+	{
+		None = 0,
+		ShadowCaster = 1,
+		MultiDrawCaster = 2,
+	}
+
 	[StructLayout(LayoutKind.Sequential)]
 	public struct BatchCullView
 	{
@@ -40,10 +49,9 @@ namespace IndirectRendering.Burst
 		public int PlaneCount;
 		// The view's draws go in row Row of the outputs.
 		public int Row;
-		// Batches draw only with all of these BatchFlags.
-		public int RequiredFlags;
-		// Batches with any of these BatchFlags are left out of the row's draws.
-		public int ExcludedFlags;
+		public BatchCullFlags RequiredFlags;
+		public BatchCullFlags ExcludedFlags;
+		public float LodPadding;
 	}
 
 	/// <summary>
@@ -60,12 +68,8 @@ namespace IndirectRendering.Burst
 	/// <summary>
 	/// For each view, finds the batches with instances in a cell that passes
 	/// the view's inward-facing planes, its sphere and the batch's LOD
-	/// distances scaled by LodScale from LodOrigin, with the bounds of the
-	/// batch's entries that pass. Of those with the view's RequiredFlags, it
-	/// writes the ones without its ExcludedFlags to Draws, compacted in batch
-	/// order from Row * BatchCount, with their count in DrawCounts[Row], and
-	/// unites all of them, excluded or not, into RowBounds[Row], under the first
-	/// one's index.
+	/// distances scaled by LodScale from LodOrigin, widened by LodPadding, with
+	/// the bounds of the batch's entries that pass.
 	/// </summary>
 	[BurstCompile]
 	public struct MarkVisibleBatchesJob : IJobParallelFor
@@ -74,7 +78,7 @@ namespace IndirectRendering.Burst
 		[ReadOnly] public NativeArray<BatchCullEntry> Entries;
 		[ReadOnly] public NativeArray<BatchCullView> Views;
 		[ReadOnly] public NativeArray<float4> Planes;
-		[ReadOnly] public NativeArray<byte> BatchFlags;
+		[ReadOnly] public NativeArray<BatchCullFlags> BatchFlags;
 		[ReadOnly] public int CellCount;
 		[ReadOnly] public int BatchCount;
 
@@ -106,8 +110,8 @@ namespace IndirectRendering.Burst
 				}
 
 				var offsetToCenter = math.abs(cell.Center - view.LodOrigin);
-				var minimumDistance = math.length(math.max(offsetToCenter - cell.Extents, 0f));
-				var maximumDistance = math.length(offsetToCenter + cell.Extents);
+				var minimumDistance = math.length(math.max(offsetToCenter - cell.Extents, 0f)) - view.LodPadding;
+				var maximumDistance = math.length(offsetToCenter + cell.Extents) + view.LodPadding;
 				var entryEnd = cell.EntryStart + cell.EntryCount;
 				for (var entryIndex = cell.EntryStart; entryIndex < entryEnd; entryIndex += 1)
 				{
@@ -142,7 +146,7 @@ namespace IndirectRendering.Burst
 			{
 				var minimum = boundsMinimum[batchIndex];
 				var maximum = boundsMaximum[batchIndex];
-				var flags = (int)BatchFlags[batchIndex];
+				var flags = BatchFlags[batchIndex];
 				if (minimum.x > maximum.x || (flags & view.RequiredFlags) != view.RequiredFlags)
 				{
 					continue;

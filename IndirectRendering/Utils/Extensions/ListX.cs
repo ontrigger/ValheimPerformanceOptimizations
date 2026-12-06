@@ -16,6 +16,42 @@ namespace IndirectRendering.Extensions
 			return true;
 		}
 
+		public static void UnionSorted(this List<int> list, List<int> other, List<int> result)
+		{
+			result.Clear();
+			var listIndex = 0;
+			var otherIndex = 0;
+			while (listIndex < list.Count && otherIndex < other.Count)
+			{
+				var listItem = list[listIndex];
+				var otherItem = other[otherIndex];
+				if (listItem <= otherItem)
+				{
+					result.Add(listItem);
+					listIndex += 1;
+					if (listItem == otherItem)
+					{
+						otherIndex += 1;
+					}
+				}
+				else
+				{
+					result.Add(otherItem);
+					otherIndex += 1;
+				}
+			}
+
+			for (; listIndex < list.Count; listIndex += 1)
+			{
+				result.Add(list[listIndex]);
+			}
+
+			for (; otherIndex < other.Count; otherIndex += 1)
+			{
+				result.Add(other[otherIndex]);
+			}
+		}
+
 		/// <summary>
 		/// Whether list holds every item of subset; both are sorted ascending.
 		/// </summary>

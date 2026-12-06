@@ -50,12 +50,14 @@ public sealed class IndirectRendererShaders
 		ScatterInstancesKernel = frustumCullShader.FindKernel("ScatterInstances");
 		CopyInstancesKernel = frustumCullShader.FindKernel("CopyInstances");
 		PrepareMultiDrawArgumentsKernel = frustumCullShader.FindKernel("PrepareMultiDrawArguments");
+		PrepareLocalMultiDrawsKernel = frustumCullShader.FindKernel("PrepareLocalMultiDraws");
 		ShadowFrustumCullGroupSize = GetThreadGroupSize(ShadowFrustumCullKernel).x;
 		ViewCullGroupSize = GetThreadGroupSize(ViewCullKernel).x;
 		ClearInstanceCountsGroupSize = GetThreadGroupSize(ClearInstanceCountsKernel).x;
 		ScatterInstancesGroupSize = GetThreadGroupSize(ScatterInstancesKernel).x;
 		CopyInstancesGroupSize = GetThreadGroupSize(CopyInstancesKernel).x;
 		PrepareMultiDrawArgumentsGroupSize = GetThreadGroupSize(PrepareMultiDrawArgumentsKernel).x;
+		PrepareLocalMultiDrawsGroupSize = GetThreadGroupSize(PrepareLocalMultiDrawsKernel).x;
 		ClearShadowReceiverMapGroupSize = GetThreadGroupSize(ClearShadowReceiverMapKernel).x;
 		ScatterShadowReceiversGroupSize = GetThreadGroupSize(ScatterShadowReceiversKernel);
 	}
@@ -72,12 +74,14 @@ public sealed class IndirectRendererShaders
 	internal int ScatterInstancesKernel { get; }
 	internal int CopyInstancesKernel { get; }
 	internal int PrepareMultiDrawArgumentsKernel { get; }
+	internal int PrepareLocalMultiDrawsKernel { get; }
 	internal int ShadowFrustumCullGroupSize { get; }
 	internal int ViewCullGroupSize { get; }
 	internal int ClearInstanceCountsGroupSize { get; }
 	internal int ScatterInstancesGroupSize { get; }
 	internal int CopyInstancesGroupSize { get; }
 	internal int PrepareMultiDrawArgumentsGroupSize { get; }
+	internal int PrepareLocalMultiDrawsGroupSize { get; }
 	internal int ClearShadowReceiverMapGroupSize { get; }
 	internal Vector2Int ScatterShadowReceiversGroupSize { get; }
 

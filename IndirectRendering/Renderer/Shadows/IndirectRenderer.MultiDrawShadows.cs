@@ -53,7 +53,7 @@ public sealed partial class IndirectRenderer
 	}
 
 	/// <returns>Whether this frame's shadows draw their multi-draw batches through native multi-draw.</returns>
-	private bool PrepareMultiDrawCasters()
+	private bool TryPrepareMultiDrawCasters()
 	{
 		if (!MultiDraw.Supported || !multiDrawCasters.HasResolver) { return false; }
 
@@ -86,8 +86,7 @@ public sealed partial class IndirectRenderer
 	}
 
 	// Records the dispatch that prepares viewIndex's multi-draw arguments, then
-	// one multi-draw per caster material over them. The arguments hold no
-	// instances for batches outside the view or the layers of cullingMask.
+	// one multi-draw per caster material over them.
 	private void RecordMultiDrawPass(CommandBuffer commandBuffer, MultiDrawPass pass, int viewIndex, int cullingMask)
 	{
 		var batchCount = multiDrawCasters.BatchCount;

@@ -22,8 +22,6 @@ public sealed partial class IndirectRenderer : IDisposable
 	private static readonly int InstanceCountId = Shader.PropertyToID("_InstanceCount");
 	private static readonly int ShadowInputInstancesId = Shader.PropertyToID("_InputInstances");
 	private static readonly int ShadowCascadeSpheresId = Shader.PropertyToID("_ShadowCascadeSpheres");
-	private static readonly int CullDiagnosticsId = Shader.PropertyToID("_CullDiagnostics");
-	private static readonly int CullDiagnosticsEnabledId = Shader.PropertyToID("_CullDiagnosticsEnabled");
 	private static readonly int IndirectArgumentWordCount = GraphicsBuffer.IndirectDrawIndexedArgs.size / sizeof(uint);
 
 	// Indexed by batch id; see BatchDefinitions.
@@ -36,9 +34,10 @@ public sealed partial class IndirectRenderer : IDisposable
 	// Bumped when a buffer the draws' property blocks bind is replaced, or the
 	// batch count moves their draw indices; see BindInstanceBuffers.
 	private int materialBindingsVersion;
-	// Bumped when anything the recorded shadow command buffers capture changes,
-	// which includes every material bindings change.
-	private int shadowRecordingVersion;
+	// Bumped when anything the recorded directional or local shadow command
+	// buffers capture changes, which includes every material bindings change.
+	private int directionalShadowRecordingVersion;
+	private int localShadowRecordingVersion;
 
 	/// <param name="overrideStore">
 	/// Holds the game's per-instance override struct, which its shaders read as
@@ -109,7 +108,7 @@ public sealed partial class IndirectRenderer : IDisposable
 	/// </summary>
 	public void Render(Camera camera, Light directionalLight, IReadOnlyList<Light> shadowedLights)
 	{
-		renderedFrame = Time.frameCount;
+		lastRenderedFrame = Time.frameCount;
 		if (!Enabled || !camera || !directionalLight)
 		{
 			SkipFrame();
@@ -138,7 +137,8 @@ public sealed partial class IndirectRenderer : IDisposable
 		var instanceCount = instanceSlots.LiveCount != 0 ? instanceSlots.HighWaterMark : 0;
 		var hasShadowWork = instanceCount != 0 && shadowCascadeCount != 0;
 		// The batch cull leaves the multi-draw casters out of the shadow draws.
-		SetMultiDrawActive(hasShadowWork && PrepareMultiDrawCasters());
+		SetMultiDrawActive(hasShadowWork && TryPrepareMultiDrawCasters());
+		UpdateLocalMultiDrawLayout();
 		if (instanceCount != 0)
 		{
 			Profiler.BeginSample("BatchCullSchedule");
@@ -151,18 +151,14 @@ public sealed partial class IndirectRenderer : IDisposable
 			EnsureShadowFixedBuffers();
 		}
 
-		EnsureCullDiagnosticsBuffer();
-		PrepareCullDiagnostics(instanceCount);
-	#if DEBUG
-		unityShadowSubmissionCount = 0;
-		cameraSubmissionCount = 0;
-	#endif
+		ValidateVisibleRangesPeriodically();
 		UpdateShadowReceiverResources(camera, directionalLight, hasShadowWork);
 
 		if (instanceCount != 0)
 		{
 			Profiler.BeginSample("ViewCulling");
 			DispatchViewCull(viewProjectionMatrix, instanceCount);
+			DispatchLocalMultiDrawPrepare();
 			Profiler.EndSample();
 
 			Profiler.BeginSample("BatchCullWait");
@@ -199,8 +195,6 @@ public sealed partial class IndirectRenderer : IDisposable
 		Profiler.BeginSample("QueuedViews");
 		RunQueuedViews(instanceCount != 0);
 		Profiler.EndSample();
-
-		LogShadowDiagnostics();
 	}
 
 	/// <summary>
@@ -231,7 +225,18 @@ public sealed partial class IndirectRenderer : IDisposable
 
 	private void InvalidateShadowRecordings()
 	{
-		shadowRecordingVersion += 1;
+		InvalidateDirectionalShadowRecording();
+		InvalidateLocalShadowRecordings();
+	}
+
+	private void InvalidateDirectionalShadowRecording()
+	{
+		directionalShadowRecordingVersion += 1;
+	}
+
+	private void InvalidateLocalShadowRecordings()
+	{
+		localShadowRecordingVersion += 1;
 	}
 
 	private void UploadInstanceChanges()
@@ -257,12 +262,12 @@ public sealed partial class IndirectRenderer : IDisposable
 		GraphicsBufferX.Release(ref shadowCascadeSpheresBuffer);
 		GraphicsBufferX.Release(ref emptyShadowArgumentsBuffer);
 		ReleaseMultiDrawShadows();
+		DisposeLocalMultiDraw();
 		if (shadowCascadeCaptureMaterial)
 		{
 			UnityEngine.Object.Destroy(shadowCascadeCaptureMaterial);
 		}
 		shadowCascadeCaptureMaterial = null;
-		GraphicsBufferX.Release(ref cullDiagnosticsBuffer);
 
 		batchData = Array.Empty<BatchData>();
 		batchVisibleOffsets = Array.Empty<uint>();
@@ -273,9 +278,6 @@ public sealed partial class IndirectRenderer : IDisposable
 		layoutBatchCount = 0;
 		layoutDirty = true;
 		InvalidateMaterialBindings();
-	#if DEBUG
-		unityShadowSubmissionCount = 0;
-	#endif
 	}
 
 	/// <summary>
@@ -329,7 +331,8 @@ public sealed partial class IndirectRenderer : IDisposable
 		var bounds = runtimeBatch.MeshBounds.TransformBy(objectToWorld);
 		float3 boundsMinimum = bounds.min;
 		float3 boundsMaximum = bounds.max;
-		batchCells.Add(runtimeBatch.Index, objectToWorld.GetPosition(),boundsMinimum, boundsMaximum, lodRange);
+		batchCells.Add(runtimeBatch.Index, objectToWorld.GetPosition(), boundsMinimum, boundsMaximum, lodRange);
+		NoteLocalShadowCasterChange(runtimeBatch, boundsMinimum, boundsMaximum);
 		if (runtimeBatch.RegisteredInstanceCount == 0)
 		{
 			runtimeBatch.WorldBoundsMinimum = boundsMinimum;

@@ -140,8 +140,10 @@ internal sealed class BatchCellGrid : IDisposable
 	/// Moves an instance added at oldPosition to newPosition, with its new
 	/// bounds and LOD range. Within one cell the entry and cell bounds only
 	/// grow, as with Add, so they cover the instance's path through the cell.
+	/// Returns whether the instance changed cells or grew its entry's bounds,
+	/// which can add its batch to a view.
 	/// </summary>
-	internal void Move(
+	internal bool TryMove(
 		int batchIndex,
 		float3 oldPosition,
 		float3 newPosition,
@@ -154,12 +156,12 @@ internal sealed class BatchCellGrid : IDisposable
 		{
 			Remove(batchIndex, oldPosition);
 			Add(batchIndex, newPosition, boundsMinimum, boundsMaximum, lodRange);
-			return;
+			return true;
 		}
 
 		if (!cellByKey.TryGetValue(key, out var cell) || !cell.EntryIndexByBatch.TryGetValue(batchIndex, out var entryIndex))
 		{
-			return;
+			return false;
 		}
 
 		// Moving instances soon cover their path, so most moves grow nothing
@@ -170,7 +172,7 @@ internal sealed class BatchCellGrid : IDisposable
 		if (math.all((boundsMinimum >= entry.BoundsMinimum) & (boundsMaximum <= entry.BoundsMaximum)
 			& (lodReference >= cell.BoundsMinimum) & (lodReference <= cell.BoundsMaximum)))
 		{
-			return;
+			return false;
 		}
 
 		entry.BoundsMinimum = math.min(entry.BoundsMinimum, boundsMinimum);
@@ -178,6 +180,7 @@ internal sealed class BatchCellGrid : IDisposable
 		cell.BoundsMinimum = math.min(cell.BoundsMinimum, math.min(boundsMinimum, lodReference));
 		cell.BoundsMaximum = math.max(cell.BoundsMaximum, math.max(boundsMaximum, lodReference));
 		dirty = true;
+		return true;
 	}
 
 	internal void Clear()

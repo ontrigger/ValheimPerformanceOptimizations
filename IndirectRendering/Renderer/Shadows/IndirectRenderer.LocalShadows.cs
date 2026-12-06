@@ -1,5 +1,7 @@
 using System.Collections.Generic;
+using IndirectRendering.Collections;
 using IndirectRendering.Extensions;
+using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Profiling;
 using UnityEngine.Rendering;
@@ -17,12 +19,19 @@ public sealed partial class IndirectRenderer
 
 	private const float PointShadowCullPadding = 0.4f;
 
-	private static readonly ShadowMapPass[] PointShadowFacePasses =
-	{
-		ShadowMapPass.PointlightPositiveX, ShadowMapPass.PointlightNegativeX,
-		ShadowMapPass.PointlightPositiveY, ShadowMapPass.PointlightNegativeY,
-		ShadowMapPass.PointlightPositiveZ, ShadowMapPass.PointlightNegativeZ,
-	};
+	private const int PointShadowFaceCount = 6;
+
+	// A light's views record the casters this far beyond what they see, so as
+	// to not rerecord every frame; see RecordLocalShadowDraws.
+	private const float LocalShadowMoveMargin = 1f;
+	// The same for the camera, which picks the casters' LODs.
+	private const float LocalShadowCameraMargin = 4f;
+	private const int MaxLocalShadowCasterChanges = 256;
+
+	private const int LocalShadowRecordingGrowthLimit = 2;
+	private const int LocalShadowRecordingMinimumLimit = 16;
+
+	private static readonly int ShadowLightOriginId = Shader.PropertyToID("_VPOShadowLightOrigin");
 
 	private static readonly Quaternion[] PointShadowFaceRotations =
 	{
@@ -34,70 +43,160 @@ public sealed partial class IndirectRenderer
 		Quaternion.LookRotation(Vector3.back, Vector3.up),
 	};
 
-	private readonly List<Light> shadowedLights = new();
-	private readonly List<ShadowedLightView> shadowedLightViews = new();
-	private int firstShadowedLightView;
+	private static readonly CubemapFace[] PointShadowFaces =
+	{
+		CubemapFace.PositiveX, CubemapFace.NegativeX, CubemapFace.PositiveY,
+		CubemapFace.NegativeY, CubemapFace.PositiveZ, CubemapFace.NegativeZ,
+	};
+
+	private static readonly Quaternion[] PointShadowFaceDrawRotations =
+	{
+		Quaternion.LookRotation(Vector3.right, Vector3.down),
+		Quaternion.LookRotation(Vector3.left, Vector3.down),
+		Quaternion.LookRotation(Vector3.up, Vector3.forward),
+		Quaternion.LookRotation(Vector3.down, Vector3.back),
+		Quaternion.LookRotation(Vector3.forward, Vector3.down),
+		Quaternion.LookRotation(Vector3.back, Vector3.down),
+	};
+
+	private static readonly Vector3 PointShadowFaceDrawScale = new(-1f, 1f, -1f);
+
 	private readonly List<LocalShadowBuffer> localShadowBuffers = new();
-	private List<int> localShadowBatchesScratch = new();
+	private readonly Dictionary<int, LocalShadowBuffer> localShadowBufferByLightId = new();
+	private readonly Stack<LocalShadowBuffer> freeLocalShadowBuffers = new();
+	private readonly List<LocalShadowBuffer> visibleLocalShadowBuffers = new();
+	// The lights' view rows, from FixedViewCount on; its end is where the
+	// queued views' rows start.
+	private readonly ContiguousRangeAllocator localShadowRows = new();
+	private readonly List<int> shadowedLightViewMasks = new();
+	private int localShadowCollection;
+	// The single-draw shadow casters added, or moved into new space, since the
+	// last recording; see NoteLocalShadowCasterChange.
+	private readonly List<(Bounds Bounds, int BatchIndex)> localShadowCasterChanges = new();
+	private bool localShadowCasterChangesOverflowed;
+	// Swapped with a face's recorded batches by TryUniteLocalShadowFace.
+	private List<int> localShadowCulledBatchesScratch = new();
+	private List<int> localShadowUnionBatchesScratch = new();
+	private readonly Plane[] localShadowPlanesScratch = new Plane[6];
 
 	private GraphicsBuffer emptyShadowArgumentsBuffer;
 
-	private struct ShadowedLightView
-	{
-		internal Light Light;
-		internal ShadowMapPass Pass;
-	}
-
+	// A spot light's Buffer runs in its one shadow pass
+	// and draws its one face. A point light's FaceBuffers run after Unity
+	// rendered all six faces, behind Buffer with the multi-draw barriers, and
+	// each draws its face itself: buffers in Unity's face passes would make
+	// Unity copy the light's own casters for each of them. Each face records
+	// on its own; see RecordLocalShadowDraws.
 	private sealed class LocalShadowBuffer
 	{
 		internal readonly CommandBuffer Buffer = new() { name = "VPO Indirect Local Shadow Draws" };
+		internal readonly CommandBuffer[] FaceBuffers = new CommandBuffer[PointShadowFaceCount];
 		internal Light Light;
-		internal ShadowMapPass Pass;
+		internal int LightId;
+		internal bool IsPoint;
+		internal bool Attached;
+		// The first of the light's ViewCount view rows, which it keeps while it
+		// has shadows.
+		internal int FirstRow;
+		internal int CollectedMark;
 		internal int RecordedVersion = -1;
-		internal int RecordedViewIndex;
 		internal int RecordedCullingMask;
-		internal List<int> RecordedBatches = new();
-		internal readonly MultiDrawPass MultiDraw = new();
+		// What a point light's face matrices were recorded with. The casters'
+		// shaders follow the light from RecordedPosition; see VPOShadowShift.
+		internal Vector3 RecordedPosition;
+		internal float RecordedRange;
+		internal float RecordedNear;
+		internal Vector3 LastCullPosition;
+		internal Vector3 LastCullLodOrigin;
+		internal float LastCullLodScale;
+		// One per view: a point light's six faces or a spot light's one.
+		internal readonly List<LocalShadowView> Views = new();
+
+		// Views can hold more, from when the buffer drew another light.
+		internal int ViewCount => IsPoint ? PointShadowFaceCount : 1;
+
+		internal CommandBuffer GetFaceBuffer(int face)
+		{
+			return IsPoint ? FaceBuffers[face] : Buffer;
+		}
 	}
 
+	private sealed class LocalShadowView
+	{
+		// Sorted ascending.
+		internal List<int> RecordedBatches = new();
+		// The view's fixed multi-draws; see RecordLocalMultiDraws.
+		internal readonly MultiDrawPass MultiDraw = new();
+		internal bool NeedsRecord;
+		// A point light face's frustum, padded like its batch cull; see
+		// ApplyLocalShadowCasterChanges.
+		internal readonly Plane[] LastCullPlanes = new Plane[6];
+	}
+
+	// Gives each shadowed light a buffer and its view rows, or keeps the ones it
+	// has, and adds the views of those in the camera's view at their rows.
+	// Rows never move while a light has shadows, so lights coming and going
+	// leave the others' recordings alone.
 	private void CollectShadowedLights(IReadOnlyList<Light> candidates)
 	{
-		shadowedLights.Clear();
+		localShadowCollection += 1;
+		// Lights that lost their shadows free their rows before new lights take some.
 		for (var index = 0; index < candidates.Count; index += 1)
 		{
 			var light = candidates[index];
 			if (light && light.isActiveAndEnabled &&
-			    GeometryUtility.TestPlanesAABB(
-				    cameraFrustumPlanes,
-				    new Bounds(light.transform.position, Vector3.one * (light.range * 2f))))
+			    localShadowBufferByLightId.TryGetValue(light.GetInstanceID(), out var buffer))
 			{
-				shadowedLights.Add(light);
+				buffer.CollectedMark = localShadowCollection;
 			}
 		}
 
-		shadowedLightViews.Clear();
-		firstShadowedLightView = FixedViewCount + views.Count;
-		foreach (var light in shadowedLights)
+		for (var index = localShadowBuffers.Count - 1; index >= 0; index -= 1)
 		{
+			if (localShadowBuffers[index].CollectedMark != localShadowCollection)
+			{
+				ReleaseLocalShadowBuffer(index);
+			}
+		}
+
+		visibleLocalShadowBuffers.Clear();
+		for (var index = 0; index < candidates.Count; index += 1)
+		{
+			var light = candidates[index];
+			if (!light || !light.isActiveAndEnabled) { continue; }
+
+			var buffer = GetLocalShadowBuffer(light);
+			if (GeometryUtility.TestPlanesAABB(
+				    cameraFrustumPlanes,
+				    new Bounds(light.transform.position, Vector3.one * (light.range * 2f))))
+			{
+				visibleLocalShadowBuffers.Add(buffer);
+			}
+		}
+
+		shadowedLightViewMasks.Clear();
+		foreach (var buffer in visibleLocalShadowBuffers)
+		{
+			var light = buffer.Light;
 			var lightTransform = light.transform;
 			var position = lightTransform.position;
-			var near = Mathf.Max(0.01f, light.shadowNearPlane);
-			if (light.type == LightType.Spot)
+			var near = GetLocalShadowCullNearPlane(light);
+			if (!buffer.IsPoint)
 			{
-				AddShadowedLightView(
-					light,
-					ShadowMapPass.Spotlight,
-					IndirectView.Perspective(
-						position,
-						lightTransform.rotation,
-						Mathf.Min(light.spotAngle + 2f, 179f),
-						near,
-						light.range,
-						0f));
+				var spotView = IndirectView.Perspective(
+					position,
+					lightTransform.rotation,
+					Mathf.Min(light.spotAngle + 2f, 179f),
+					near,
+					light.range,
+					0f);
+				spotView.BatchCullSphereOnly = true;
+				spotView.CullPadding = LocalShadowMoveMargin;
+				AddShadowedLightView(buffer.FirstRow, spotView, light.cullingMask);
 				continue;
 			}
 
-			for (var face = 0; face < PointShadowFacePasses.Length; face += 1)
+			for (var face = 0; face < PointShadowFaceCount; face += 1)
 			{
 				var view = IndirectView.Perspective(
 					position,
@@ -106,66 +205,214 @@ public sealed partial class IndirectRenderer
 					near,
 					light.range,
 					0f);
-				view.CullPadding = PointShadowCullPadding;
-				AddShadowedLightView(light, PointShadowFacePasses[face], view);
+				view.CullPadding = PointShadowCullPadding + LocalShadowMoveMargin;
+				AddShadowedLightView(buffer.FirstRow + face, view, light.cullingMask);
 			}
 		}
 	}
 
-	private void AddShadowedLightView(Light light, ShadowMapPass pass, IndirectView view)
+	private void AddShadowedLightView(int row, IndirectView view, int cullingMask)
 	{
+		shadowedLightViewMasks.Add(cullingMask);
 		view.LodOrigin = cameraLodParameters;
 		view.LodScale = cameraLodParameters.w;
+		view.LodPadding = LocalShadowCameraMargin;
 		view.ShadowCastersOnly = true;
 		views.Add(view);
-		shadowedLightViews.Add(new ShadowedLightView { Light = light, Pass = pass });
+		viewRows.Add(row);
 	}
 
+	private LocalShadowBuffer GetLocalShadowBuffer(Light light)
+	{
+		var lightId = light.GetInstanceID();
+		var isPoint = light.type != LightType.Spot;
+		if (localShadowBufferByLightId.TryGetValue(lightId, out var buffer))
+		{
+			if (buffer.IsPoint == isPoint) { return buffer; }
+
+			ReleaseLocalShadowBuffer(localShadowBuffers.IndexOf(buffer));
+		}
+
+		buffer = freeLocalShadowBuffers.Count != 0 ? freeLocalShadowBuffers.Pop() : new LocalShadowBuffer();
+		buffer.Light = light;
+		buffer.LightId = lightId;
+		buffer.IsPoint = isPoint;
+		buffer.FirstRow = FixedViewCount + localShadowRows.Allocate(buffer.ViewCount);
+		buffer.RecordedVersion = -1;
+		buffer.CollectedMark = localShadowCollection;
+		localShadowBufferByLightId.Add(lightId, buffer);
+		localShadowBuffers.Add(buffer);
+		return buffer;
+	}
+
+	private void ReleaseLocalShadowBuffer(int index)
+	{
+		var buffer = localShadowBuffers[index];
+		DetachLocalShadowBuffer(buffer);
+		localShadowRows.Free(buffer.FirstRow - FixedViewCount, buffer.ViewCount);
+		localShadowBufferByLightId.Remove(buffer.LightId);
+		localShadowBuffers[index] = localShadowBuffers[localShadowBuffers.Count - 1];
+		localShadowBuffers.RemoveAt(localShadowBuffers.Count - 1);
+		buffer.Light = null;
+		freeLocalShadowBuffers.Push(buffer);
+	}
+
+	private void ReleaseLocalShadowBuffers()
+	{
+		for (var index = localShadowBuffers.Count - 1; index >= 0; index -= 1)
+		{
+			ReleaseLocalShadowBuffer(index);
+		}
+
+		visibleLocalShadowBuffers.Clear();
+		shadowedLightViewMasks.Clear();
+	}
+
+	// Records the buffers of the lights in view. The others keep theirs
+	// attached: Unity skips their shadow maps, and their recordings still hold
+	// when they come back into view.
 	private void RecordLocalShadowCommandBuffers(bool hasShadowWork)
 	{
-		var viewCount = hasShadowWork ? shadowedLightViews.Count : 0;
-		for (var index = 0; index < localShadowBuffers.Count; index += 1)
+		ApplyLocalShadowCasterChanges();
+		if (!hasShadowWork)
 		{
-			var buffer = localShadowBuffers[index];
-			if (index >= viewCount || buffer.Light != shadowedLightViews[index].Light ||
-			    buffer.Pass != shadowedLightViews[index].Pass)
+			foreach (var buffer in localShadowBuffers)
 			{
 				DetachLocalShadowBuffer(buffer);
 			}
+
+			return;
 		}
 
-		if (viewCount == 0) { return; }
-
-		for (var index = 0; index < viewCount; index += 1)
+		foreach (var buffer in visibleLocalShadowBuffers)
 		{
-			if (localShadowBuffers.Count == index)
+			if (!buffer.Attached)
 			{
-				localShadowBuffers.Add(new LocalShadowBuffer());
+				AttachLocalShadowBuffer(buffer);
 			}
 
-			var buffer = localShadowBuffers[index];
-			var lightView = shadowedLightViews[index];
-			if (buffer.Light != lightView.Light)
-			{
-				lightView.Light.AddCommandBuffer(LightEvent.BeforeShadowMapPass, buffer.Buffer, lightView.Pass);
-				buffer.Light = lightView.Light;
-				buffer.Pass = lightView.Pass;
-			}
-
-			RecordLocalShadowDraws(buffer, lightView.Light.cullingMask, index);
+			RecordLocalShadowDraws(buffer);
 		}
 	}
 
-	// Re-records only when the view gained a batch, or its index or the
-	// recorded buffers changed; the draws' instance counts are read on the GPU,
-	// so batches that left the view draw nothing until then. With
-	// multiDrawActive, the multi-draw batches go in the light's native multi-draws
-	// and the rest draw one by one.
-	private void RecordLocalShadowDraws(LocalShadowBuffer buffer, int cullingMask, int lightViewIndex)
+	private static void AttachLocalShadowBuffer(LocalShadowBuffer buffer)
 	{
-		var batches = localShadowBatchesScratch;
+		var light = buffer.Light;
+		buffer.Attached = true;
+		if (!buffer.IsPoint)
+		{
+			light.AddCommandBuffer(LightEvent.BeforeShadowMapPass, buffer.Buffer, ShadowMapPass.Spotlight);
+			return;
+		}
+
+		light.AddCommandBuffer(LightEvent.AfterShadowMap, buffer.Buffer, ShadowMapPass.All);
+		for (var face = 0; face < PointShadowFaceCount; face += 1)
+		{
+			buffer.FaceBuffers[face] ??= new CommandBuffer { name = "VPO Indirect Local Shadow Face Draws" };
+			light.AddCommandBuffer(LightEvent.AfterShadowMap, buffer.FaceBuffers[face], ShadowMapPass.All);
+		}
+	}
+
+	// A face records the casters its batch cull found. That cull is padded by
+	// LocalShadowMoveMargin and its LOD test by LocalShadowCameraMargin (see
+	// CollectShadowedLights), and the GPU cull draws only what the face sees,
+	// so a recording holds while the light and the camera stay within their
+	// margins of LastCullPosition and LastCullLodOrigin. Past them, each face checks
+	// its recording against this frame's cull and records again only when it
+	// misses a batch; casters added near the light record only the faces they
+	// are new to (see ApplyLocalShadowCasterChanges). A change of the
+	// recorded buffers, the mask or a point light's matrices records
+	// every face. With multiDrawActive, a view's multi-draw batches go in the
+	// light's native multi-draws and the rest draw one by one.
+	private void RecordLocalShadowDraws(LocalShadowBuffer buffer)
+	{
+		var viewCount = buffer.ViewCount;
+		while (buffer.Views.Count < viewCount)
+		{
+			buffer.Views.Add(new LocalShadowView());
+		}
+
+		var light = buffer.Light;
+		var cullingMask = light.cullingMask;
+		var position = light.transform.position;
+		var range = light.range;
+		var near = GetLocalShadowNearPlane(light);
+		var lodOrigin = (Vector3)cameraLodParameters;
+		var lodScale = cameraLodParameters.w;
+		if (buffer.RecordedVersion != localShadowRecordingVersion ||
+		    buffer.RecordedCullingMask != cullingMask ||
+		    (buffer.IsPoint && (buffer.RecordedRange != range || buffer.RecordedNear != near)))
+		{
+		#if DEBUG
+			LogLocalShadowRecord(buffer, DescribeFullLocalShadowRecord(buffer, cullingMask, range, near));
+		#endif
+			RecordLocalShadowFaces(buffer, cullingMask, position, range, near);
+			return;
+		}
+
+		if (buffer.RecordedRange != range ||
+		    (position - buffer.LastCullPosition).sqrMagnitude > LocalShadowMoveMargin * LocalShadowMoveMargin ||
+		    (lodOrigin - buffer.LastCullLodOrigin).sqrMagnitude > LocalShadowCameraMargin * LocalShadowCameraMargin ||
+		    buffer.LastCullLodScale != lodScale)
+		{
+			for (var face = 0; face < viewCount; face += 1)
+			{
+				buffer.Views[face].NeedsRecord |= TryUniteLocalShadowFace(buffer.Views[face], buffer.FirstRow + face, cullingMask);
+			}
+
+			buffer.RecordedRange = range;
+			buffer.LastCullPosition = position;
+			buffer.LastCullLodOrigin = lodOrigin;
+			buffer.LastCullLodScale = lodScale;
+			UpdateLocalShadowCullPlanes(buffer);
+		}
+
+		for (var face = 0; face < viewCount; face += 1)
+		{
+			var view = buffer.Views[face];
+			if (!view.NeedsRecord) { continue; }
+
+		#if DEBUG
+			LogLocalShadowRecord(buffer, $"face {face}");
+		#endif
+			RecordLocalShadowFace(buffer, face);
+		}
+	}
+
+	private void RecordLocalShadowFaces(LocalShadowBuffer buffer, int cullingMask, Vector3 position, float range, float near)
+	{
+		Profiler.BeginSample("LocalShadowRerecord");
+		buffer.RecordedVersion = localShadowRecordingVersion;
+		buffer.RecordedCullingMask = cullingMask;
+		buffer.RecordedPosition = position;
+		buffer.RecordedRange = range;
+		buffer.RecordedNear = near;
+		buffer.LastCullPosition = position;
+		buffer.LastCullLodOrigin = cameraLodParameters;
+		buffer.LastCullLodScale = cameraLodParameters.w;
+		UpdateLocalShadowCullPlanes(buffer);
+		if (buffer.IsPoint)
+		{
+			buffer.Buffer.Clear();
+			if (multiDrawActive)
+			{
+				RecordLocalMultiDrawBarriers(buffer.Buffer);
+			}
+		}
+
+		for (var face = 0; face < buffer.ViewCount; face += 1)
+		{
+			CollectLocalShadowFaceBatches(buffer.FirstRow + face, cullingMask, buffer.Views[face].RecordedBatches);
+			RecordLocalShadowFace(buffer, face);
+		}
+
+		Profiler.EndSample();
+	}
+
+	// Fills batches with the single-draw casters found in the view, on the layers of cullingMask, in ascending order.
+	private void CollectLocalShadowFaceBatches(int viewIndex, int cullingMask, List<int> batches)
+	{
 		batches.Clear();
-		var viewIndex = firstShadowedLightView + lightViewIndex;
 		// The batch cull left only shadow casters in the view, and with
 		// multiDrawActive, only the ones that do not multi-draw.
 		var drawCount = CopyViewDraws(viewIndex, ref viewDrawsScratch);
@@ -178,34 +425,175 @@ public sealed partial class IndirectRenderer
 				batches.Add(batchIndex);
 			}
 		}
+	}
 
-		// copetimizations
-		if (buffer.RecordedVersion == shadowRecordingVersion && buffer.RecordedViewIndex == viewIndex &&
-		    buffer.RecordedCullingMask == cullingMask &&
-		    buffer.RecordedBatches.ContainsSorted(batches))
+	// Adds the batches this frame's cull that weren't there on the previous rerecord
+	// Returns false when the recording already holds them all. The lists only
+	// change places, so this allocates nothing once their capacities settle.
+	private bool TryUniteLocalShadowFace(LocalShadowView view, int viewIndex, int cullingMask)
+	{
+		var culled = localShadowCulledBatchesScratch;
+		CollectLocalShadowFaceBatches(viewIndex, cullingMask, culled);
+		var recorded = view.RecordedBatches;
+		if (recorded.ContainsSorted(culled)) { return false; }
+
+		recorded.UnionSorted(culled, localShadowUnionBatchesScratch);
+		var limit = LocalShadowRecordingGrowthLimit * Mathf.Max(culled.Count, LocalShadowRecordingMinimumLimit);
+		if (localShadowUnionBatchesScratch.Count <= limit)
 		{
-			return;
+			view.RecordedBatches = localShadowUnionBatchesScratch;
+			localShadowUnionBatchesScratch = recorded;
+		}
+		else
+		{
+			view.RecordedBatches = culled;
+			localShadowCulledBatchesScratch = recorded;
 		}
 
-		Profiler.BeginSample("LocalShadowRerecord");
-		localShadowBatchesScratch = buffer.RecordedBatches;
-		buffer.RecordedBatches = batches;
-		buffer.RecordedVersion = shadowRecordingVersion;
-		buffer.RecordedViewIndex = viewIndex;
-		buffer.RecordedCullingMask = cullingMask;
-		var commandBuffer = buffer.Buffer;
+		return true;
+	}
+
+	// Each point light face's frustum at LastCullPosition, padded; see CollectShadowedLights.
+	private void UpdateLocalShadowCullPlanes(LocalShadowBuffer buffer)
+	{
+		if (!buffer.IsPoint) { return; }
+
+		var light = buffer.Light;
+		for (var face = 0; face < PointShadowFaceCount; face += 1)
+		{
+			var view = IndirectView.Perspective(
+				buffer.LastCullPosition,
+				PointShadowFaceRotations[face],
+				PointShadowFaceFieldOfView,
+				GetLocalShadowCullNearPlane(light),
+				light.range,
+				0f);
+			GeometryUtility.CalculateFrustumPlanes(view.CullingMatrix, localShadowPlanesScratch);
+			var planes = buffer.Views[face].LastCullPlanes;
+			for (var index = 0; index < planes.Length; index += 1)
+			{
+				var plane = localShadowPlanesScratch[index];
+				plane.distance += PointShadowCullPadding + LocalShadowMoveMargin;
+				planes[index] = plane;
+			}
+		}
+	}
+
+	// Records the face's buffer: a spot light's, or a point light face's,
+	// which binds the face and its matrices itself.
+	private void RecordLocalShadowFace(LocalShadowBuffer buffer, int face)
+	{
+		Profiler.BeginSample("LocalShadowFaceRecord");
+		var view = buffer.Views[face];
+		view.NeedsRecord = false;
+		var viewIndex = buffer.FirstRow + face;
+		var commandBuffer = buffer.GetFaceBuffer(face);
 		commandBuffer.Clear();
+		var lightOrigin = Vector4.zero;
+		if (buffer.IsPoint)
+		{
+			var position = buffer.RecordedPosition;
+			lightOrigin = new Vector4(position.x, position.y, position.z, 1f);
+			commandBuffer.SetRenderTarget(
+				new RenderTargetIdentifier(BuiltinRenderTextureType.CurrentActive, 0, PointShadowFaces[face]));
+			commandBuffer.SetViewProjectionMatrices(
+				Matrix4x4.TRS(position, PointShadowFaceDrawRotations[face], PointShadowFaceDrawScale).inverse,
+				Matrix4x4.Perspective(90f, 1f, buffer.RecordedNear, buffer.RecordedRange));
+		}
+		else if (multiDrawActive)
+		{
+			RecordLocalMultiDrawBarriers(commandBuffer);
+		}
+
 		// Unity sets its caster depth bias only inside the shadow job, after this
 		// buffer runs; without it the indirect casters shadow themselves.
 		commandBuffer.SetGlobalDepthBias(LocalShadowDepthBias, LocalShadowSlopeDepthBias);
 		if (multiDrawActive)
 		{
-			RecordMultiDrawPass(commandBuffer, buffer.MultiDraw, viewIndex, cullingMask);
+			RecordLocalMultiDraws(commandBuffer, view.MultiDraw, viewIndex, lightOrigin);
 		}
 
+		RecordLocalShadowViewDraws(commandBuffer, viewIndex, view.RecordedBatches, lightOrigin);
+		commandBuffer.SetGlobalDepthBias(0f, 0f);
+		Profiler.EndSample();
+	}
+
+	private void NoteLocalShadowCasterChange(RuntimeBatch runtimeBatch, float3 boundsMinimum, float3 boundsMaximum)
+	{
+		if (localShadowBuffers.Count == 0 || localShadowCasterChangesOverflowed ||
+		    !runtimeBatch.ShadowEligible || (multiDrawActive && runtimeBatch.MultiDrawCaster))
+		{
+			return;
+		}
+
+		if (localShadowCasterChanges.Count == MaxLocalShadowCasterChanges)
+		{
+			localShadowCasterChanges.Clear();
+			localShadowCasterChangesOverflowed = true;
+			return;
+		}
+
+		var bounds = new Bounds();
+		bounds.SetMinMax(boundsMinimum, boundsMaximum);
+		localShadowCasterChanges.Add((bounds, runtimeBatch.Index));
+	}
+
+	private void ApplyLocalShadowCasterChanges()
+	{
+		if (localShadowCasterChanges.Count == 0 && !localShadowCasterChangesOverflowed) { return; }
+
+		foreach (var buffer in localShadowBuffers)
+		{
+			// A recording of another version records every face anyway.
+			if (buffer.RecordedVersion != localShadowRecordingVersion) { continue; }
+
+			if (localShadowCasterChangesOverflowed)
+			{
+				buffer.RecordedVersion = -1;
+				continue;
+			}
+
+			var reach = buffer.RecordedRange + LocalShadowMoveMargin + PointShadowCullPadding;
+			foreach (var (bounds, batchIndex) in localShadowCasterChanges)
+			{
+				if (bounds.SqrDistance(buffer.LastCullPosition) > reach * reach ||
+				    (buffer.RecordedCullingMask & (1 << runtimeBatches[batchIndex].ShadowRenderParams.layer)) == 0)
+				{
+					continue;
+				}
+
+				for (var face = 0; face < buffer.ViewCount; face += 1)
+				{
+					var view = buffer.Views[face];
+					if (buffer.IsPoint && !GeometryUtility.TestPlanesAABB(view.LastCullPlanes, bounds)) { continue; }
+
+					var index = view.RecordedBatches.BinarySearch(batchIndex);
+					if (index >= 0) { continue; }
+
+					view.RecordedBatches.Insert(~index, batchIndex);
+					view.NeedsRecord = true;
+				}
+			}
+		}
+
+		localShadowCasterChanges.Clear();
+		localShadowCasterChangesOverflowed = false;
+	}
+
+	// lightOrigin is a point light face's _VPOShadowLightOrigin, or zero. The
+	// view's properties are shared with other draws of the view index, and a
+	// recorded draw keeps a copy, so it is reset after each.
+	private void RecordLocalShadowViewDraws(
+		CommandBuffer commandBuffer,
+		int viewIndex,
+		List<int> batches,
+		Vector4 lightOrigin)
+	{
 		foreach (var batchIndex in batches)
 		{
 			var runtimeBatch = runtimeBatches[batchIndex];
+			var properties = GetViewMaterialProperties(runtimeBatch, viewIndex);
+			properties.SetVector(ShadowLightOriginId, lightOrigin);
 			commandBuffer.DrawMeshInstancedIndirect(
 				runtimeBatch.Mesh,
 				runtimeBatch.SubMeshIndex,
@@ -213,11 +601,22 @@ public sealed partial class IndirectRenderer
 				runtimeBatch.ShadowCasterPass,
 				indirectArgumentsBuffer,
 				(viewIndex * runtimeBatches.Count + batchIndex) * GraphicsBuffer.IndirectDrawIndexedArgs.size,
-				GetViewMaterialProperties(runtimeBatch, viewIndex));
+				properties);
+			properties.SetVector(ShadowLightOriginId, Vector4.zero);
 		}
+	}
 
-		commandBuffer.SetGlobalDepthBias(0f, 0f);
-		Profiler.EndSample();
+	// Unity clamps the near plane to 0.1 or 1% of the range, whichever is lower.
+	private static float GetLocalShadowNearPlane(Light light)
+	{
+		return Mathf.Max(light.shadowNearPlane, Mathf.Min(0.1f, light.range * 0.01f));
+	}
+
+	// The near plane the light's views cull with: at or before Unity's, so the
+	// culls keep every caster Unity's shadow map can hold.
+	private static float GetLocalShadowCullNearPlane(Light light)
+	{
+		return Mathf.Max(0.01f, light.shadowNearPlane);
 	}
 
 	// Unity skips the shadow map of a light, or a cube face, it finds no
@@ -225,32 +624,26 @@ public sealed partial class IndirectRenderer
 	// casters. One empty draw over each light's range keeps them all.
 	private void SubmitLocalShadowPlaceholders(Camera camera)
 	{
-		var index = 0;
-		while (index < shadowedLightViews.Count)
+		foreach (var buffer in visibleLocalShadowBuffers)
 		{
-			var light = shadowedLightViews[index].Light;
 			// A light none of whose views sees a caster has no shadow map to keep.
 			var batchIndex = -1;
-			while (index < shadowedLightViews.Count && shadowedLightViews[index].Light == light)
+			for (var row = buffer.FirstRow; row < buffer.FirstRow + buffer.ViewCount && batchIndex < 0; row += 1)
 			{
-				if (batchIndex < 0)
-				{
-					batchIndex = GetRowBounds(firstShadowedLightView + index).BatchIndex;
-				}
-
-				index += 1;
+				batchIndex = GetRowBounds(row).BatchIndex;
 			}
 
 			if (batchIndex < 0) { continue; }
 
 			// Past the near plane on every side, but small enough to stay out of
 			// most other lights' shadow maps.
+			var light = buffer.Light;
 			SubmitEmptyShadowDraw(
 				camera,
 				runtimeBatches[batchIndex],
 				new Bounds(
 					light.transform.position,
-					Vector3.one * (Mathf.Max(0.01f, light.shadowNearPlane) * 2f + 0.5f)));
+					Vector3.one * (GetLocalShadowCullNearPlane(light) * 2f + 0.5f)));
 		}
 	}
 
@@ -268,27 +661,52 @@ public sealed partial class IndirectRenderer
 		return emptyShadowArgumentsBuffer;
 	}
 
+	// Takes the buffer off its light; the light keeps its rows.
 	private static void DetachLocalShadowBuffer(LocalShadowBuffer buffer)
 	{
-		if (buffer.Light)
+		if (!buffer.Attached) { return; }
+
+		var light = buffer.Light;
+		if (light)
 		{
-			buffer.Light.RemoveCommandBuffer(LightEvent.BeforeShadowMapPass, buffer.Buffer);
+			var lightEvent = buffer.IsPoint ? LightEvent.AfterShadowMap : LightEvent.BeforeShadowMapPass;
+			light.RemoveCommandBuffer(lightEvent, buffer.Buffer);
+			if (buffer.IsPoint)
+			{
+				foreach (var faceBuffer in buffer.FaceBuffers)
+				{
+					light.RemoveCommandBuffer(lightEvent, faceBuffer);
+				}
+			}
 		}
 
-		buffer.Light = null;
+		foreach (var faceBuffer in buffer.FaceBuffers)
+		{
+			faceBuffer?.Clear();
+		}
+
+		buffer.Attached = false;
 		buffer.Buffer.Clear();
 		buffer.RecordedVersion = -1;
 	}
 
 	private void DisposeLocalShadowBuffers()
 	{
-		foreach (var buffer in localShadowBuffers)
+		ReleaseLocalShadowBuffers();
+		foreach (var buffer in freeLocalShadowBuffers)
 		{
-			DetachLocalShadowBuffer(buffer);
 			buffer.Buffer.Release();
-			ReleaseMultiDrawPass(buffer.MultiDraw);
+			foreach (var faceBuffer in buffer.FaceBuffers)
+			{
+				faceBuffer?.Release();
+			}
+
+			foreach (var view in buffer.Views)
+			{
+				ReleaseMultiDrawPass(view.MultiDraw);
+			}
 		}
 
-		localShadowBuffers.Clear();
+		freeLocalShadowBuffers.Clear();
 	}
 }

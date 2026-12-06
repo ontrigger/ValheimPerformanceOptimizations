@@ -16,10 +16,15 @@ public sealed partial class IndirectRenderer
 	private static readonly int VisibleStrideId = Shader.PropertyToID("_VisibleStride");
 	private static readonly int ViewPositionId = Shader.PropertyToID("_VPOViewPosition");
 
-	// Set on ViewData.Flags for views that only draw shadow casters.
-	private const uint ViewShadowCastersOnlyFlag = 1u;
-	// Set on the camera's ViewData.Flags; see IsLargeEnoughUsingProjectedBounds.
-	private const uint ViewScreenSizeFlag = 4u;
+	// PieceFrustumCull.compute's VIEW_*_FLAG defines.
+	[Flags]
+	private enum ViewFlags : uint
+	{
+		None = 0,
+		ShadowCastersOnly = 1,
+		ScreenSize = 4,
+		LocalMultiDraw = 8,
+	}
 
 	[StructLayout(LayoutKind.Sequential)]
 	private struct ViewData
@@ -33,9 +38,9 @@ public sealed partial class IndirectRenderer
 		internal Vector4 LodParameters;
 		internal Vector4 Sphere;
 		internal uint ViewIndex;
-		internal uint Flags;
-		private uint _padding0;
-		private uint _padding1;
+		internal ViewFlags Flags;
+		internal uint MultiDrawCullingMask;
+		internal uint MultiDrawRow;
 	}
 
 	private struct QueuedView
@@ -49,12 +54,13 @@ public sealed partial class IndirectRenderer
 	private List<QueuedView> queuedViews = new();
 	private List<QueuedView> runningViews = new();
 	private bool viewsCollected;
-	// The collected views: the shadowed lights', then the queued ones from
-	// view index queuedViewStart.
+	// The collected views: the shadowed lights' in view, then the queued ones,
+	// and the row each is culled into.
 	private readonly List<IndirectView> views = new();
+	private readonly List<int> viewRows = new();
 	private int queuedViewStart = FixedViewCount;
-	// The last frame Render ran; see CullViewsNow.
-	private int renderedFrame = -1;
+	private int viewRowCount = FixedViewCount;
+	private int lastRenderedFrame = -1;
 
 	private const int ViewPlaneCount = 6;
 
@@ -95,7 +101,7 @@ public sealed partial class IndirectRenderer
 	/// </summary>
 	public int CullViewsNow(ReadOnlySpan<IndirectView> requestedViews)
 	{
-		if (!Enabled || requestedViews.Length == 0 || renderedFrame == Time.frameCount)
+		if (!Enabled || requestedViews.Length == 0 || lastRenderedFrame == Time.frameCount)
 		{
 			return -1;
 		}
@@ -111,17 +117,16 @@ public sealed partial class IndirectRenderer
 
 		// Render collects its own views over these.
 		views.Clear();
+		viewRows.Clear();
 		foreach (var view in requestedViews)
 		{
+			viewRows.Add(FixedViewCount + views.Count);
 			views.Add(view);
 		}
 
+		viewRowCount = FixedViewCount + views.Count;
 		CalculateViewFrustumPlanes();
-		if (FixedViewCount + views.Count > viewCapacity)
-		{
-			viewCapacity = FixedViewCount + Mathf.NextPowerOfTwo(views.Count);
-			layoutDirty = true;
-		}
+		EnsureViewCapacity();
 
 		EnsureBatchLayout();
 		var instanceCount = instanceSlots.LiveCount != 0 ? instanceSlots.HighWaterMark : 0;
@@ -129,7 +134,6 @@ public sealed partial class IndirectRenderer
 		{
 			ScheduleBatchCull(true);
 			CompleteBatchCull();
-			EnsureCullDiagnosticsBuffer();
 			DispatchViewCull(default, instanceCount, true);
 		}
 
@@ -147,8 +151,8 @@ public sealed partial class IndirectRenderer
 	{
 		if (viewIndex < 0) { return 0; }
 
-		var viewSlot = viewIndex - FixedViewCount;
-		var shadowsOnly = viewSlot >= 0 && viewSlot < views.Count && views[viewSlot].ShadowCastersOnly;
+		var viewSlot = viewRows.IndexOf(viewIndex);
+		var shadowsOnly = viewSlot >= 0 && views[viewSlot].ShadowCastersOnly;
 		// The batch cull left only shadow casters in a shadowsOnly view.
 		var drawCount = CopyViewDraws(viewIndex, ref viewDrawsScratch);
 		var draws = viewDrawsScratch;
@@ -240,22 +244,27 @@ public sealed partial class IndirectRenderer
 	private void CollectViews(IReadOnlyList<Light> shadowedLightCandidates)
 	{
 		views.Clear();
+		viewRows.Clear();
 		(queuedViews, runningViews) = (runningViews, queuedViews);
 		viewsCollected = true;
-		// The light views come first, so their indices, which their shadow
-		// command buffers record, do not move with the queued views.
 		CollectShadowedLights(shadowedLightCandidates);
-		queuedViewStart = FixedViewCount + views.Count;
+		queuedViewStart = FixedViewCount + localShadowRows.End;
 		foreach (var queuedView in runningViews)
 		{
+			viewRows.Add(queuedViewStart + views.Count - shadowedLightViewMasks.Count);
 			views.Add(queuedView.View);
 		}
 
+		viewRowCount = queuedViewStart + runningViews.Count;
 		CalculateViewFrustumPlanes();
-		var requiredCapacity = FixedViewCount + views.Count;
-		if (requiredCapacity > viewCapacity)
+		EnsureViewCapacity();
+	}
+
+	private void EnsureViewCapacity()
+	{
+		if (viewRowCount > viewCapacity)
 		{
-			viewCapacity = FixedViewCount + Mathf.NextPowerOfTwo(views.Count);
+			viewCapacity = FixedViewCount + Mathf.NextPowerOfTwo(viewRowCount - FixedViewCount);
 			layoutDirty = true;
 		}
 	}
@@ -304,7 +313,7 @@ public sealed partial class IndirectRenderer
 		ClearInstanceCounts(
 			indirectArgumentsBuffer,
 			clearStart * batchCount,
-			(FixedViewCount + views.Count - clearStart) * batchCount);
+			(viewRowCount - clearStart) * batchCount);
 
 		if (viewDataBuffer == null || viewDataBuffer.count < viewCount)
 		{
@@ -318,7 +327,7 @@ public sealed partial class IndirectRenderer
 
 		if (!viewsOnly)
 		{
-			var cameraView = new ViewData { LodParameters = cameraLodParameters, ViewIndex = 0, Flags = ViewScreenSizeFlag };
+			var cameraView = new ViewData { LodParameters = cameraLodParameters, ViewIndex = 0, Flags = ViewFlags.ScreenSize };
 			SetPlanes(ref cameraView, cameraFrustumPlanes);
 			viewData[0] = cameraView;
 		}
@@ -329,9 +338,16 @@ public sealed partial class IndirectRenderer
 			var data = new ViewData
 			{
 				LodParameters = new Vector4(view.LodOrigin.x, view.LodOrigin.y, view.LodOrigin.z, view.LodScale),
-				Sphere = view.Sphere, ViewIndex = (uint)(FixedViewCount + index),
-				Flags = view.ShadowCastersOnly ? ViewShadowCastersOnlyFlag : 0u,
+				Sphere = view.Sphere, ViewIndex = (uint)viewRows[index],
+				Flags = view.ShadowCastersOnly ? ViewFlags.ShadowCastersOnly : ViewFlags.None,
 			};
+			if (localMultiDrawActive && index < shadowedLightViewMasks.Count)
+			{
+				data.Flags |= ViewFlags.LocalMultiDraw;
+				data.MultiDrawCullingMask = (uint)shadowedLightViewMasks[index];
+				data.MultiDrawRow = (uint)(viewRows[index] - FixedViewCount);
+			}
+
 			var start = index * ViewPlaneCount;
 			data.Plane0 = viewFrustumPlanes[start];
 			data.Plane1 = viewFrustumPlanes[start + 1];
@@ -357,9 +373,7 @@ public sealed partial class IndirectRenderer
 		computeShader.SetBuffer(kernel, CullVisibleInstanceIndicesId, visibleInstanceIndicesBuffer);
 		computeShader.SetBuffer(kernel, IndirectArgumentsId, indirectArgumentsBuffer);
 		computeShader.SetBuffer(kernel, ViewsId, viewDataBuffer);
-		computeShader.SetBuffer(kernel, CullDiagnosticsId, cullDiagnosticsBuffer);
-		// Render resets and reads back the diagnostics around its own cull only.
-		computeShader.SetInt(CullDiagnosticsEnabledId, viewsOnly ? 0 : CullDiagnosticsEnabled);
+		BindLocalMultiDrawCull(computeShader, kernel);
 		ComputeDispatch.GetDimensions(
 			ComputeDispatch.GetThreadGroupCount(instanceCount, shaders.ViewCullGroupSize),
 			out var dispatchX, out var dispatchY);

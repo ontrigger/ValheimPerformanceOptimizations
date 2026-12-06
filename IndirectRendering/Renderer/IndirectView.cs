@@ -22,6 +22,9 @@ public struct IndirectView
 	// Moves the planes and sphere this far out for the batch cull only; the
 	// instance cull stays exact.
 	public float CullPadding;
+	// used to avoid rerecording turning spotlights
+	public bool BatchCullSphereOnly;
+	public float LodPadding;
 
 	public static IndirectView FromCamera(Camera camera, float lodScale)
 	{

@@ -105,7 +105,7 @@ Shader "VPO/StaticRock"
 				vpoIndirectInstanceID = VPOGetIndirectInstanceID(UNITY_GET_INSTANCE_ID(vertex));
 			#endif
 			UNITY_SETUP_INSTANCE_ID(vertex);
-			float3 worldPosition = mul(unity_ObjectToWorld, vertex.vertex).xyz;
+			float3 worldPosition = mul(unity_ObjectToWorld, vertex.vertex).xyz - VPOShadowShift();
 			float3 displacement = ValheimRipple(worldPosition, _RippleFreq, _RippleDistance);
 			vertex.vertex.xyz += mul((float3x3)unity_WorldToObject, displacement);
 		}

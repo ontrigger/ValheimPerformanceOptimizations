@@ -141,7 +141,7 @@ Shader "VPO/Piece"
 			#endif
 			UNITY_SETUP_INSTANCE_ID(vertex);
 			UNITY_INITIALIZE_OUTPUT(Input, output);
-			float3 worldPosition = mul(unity_ObjectToWorld, vertex.vertex).xyz;
+			float3 worldPosition = mul(unity_ObjectToWorld, vertex.vertex).xyz - VPOShadowShift();
 			[branch]
 			if (_RippleDistance != 0.0)
 			{
@@ -232,7 +232,7 @@ Shader "VPO/Piece"
 					float3 triplanarPosition = input.triplanarPosition;
 					float3 triplanarNormal = normalize(input.triplanarNormal);
 				#else
-					float3 triplanarPosition = input.worldPos;
+					float3 triplanarPosition = input.worldPos - VPOShadowShift();
 					// Vanilla blends by the interpolated normal, unnormalized.
 					#if defined(UNITY_PASS_SHADOWCASTER)
 						float3 triplanarNormal = input.worldNormal;

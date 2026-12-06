@@ -10,9 +10,7 @@ public sealed partial class IndirectRenderer
 
 	private readonly Plane[] cameraFrustumPlanes = new Plane[6];
 
-	// Main camera position and lodBias / (2 tan(fov / 2)), read by the camera
-	// view, the shadow views and the shadow cull; see IsInLodRange in
-	// PieceFrustumCull.compute.
+	// Main camera position and lodBias / (2 tan(fov / 2))
 	private Vector4 cameraLodParameters;
 
 	private void UpdateCameraLodParameters(Camera camera)
@@ -25,10 +23,7 @@ public sealed partial class IndirectRenderer
 	private void SubmitCameraDraws(Camera camera)
 	{
 		Profiler.BeginSample("CameraDraws");
-		var submissionCount = SubmitViewDraws(0, camera);
-	#if DEBUG
-		cameraSubmissionCount = submissionCount;
-	#endif
+		SubmitViewDraws(0, camera);
 		Profiler.EndSample();
 	}
 }

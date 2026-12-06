@@ -30,6 +30,9 @@ Shader "Hidden/VPO/MultiDrawShadowCaster"
 			#include "ValheimShaderCommon.cginc"
 			#include "Assets/IndirectRendering/Shaders/VPOMultiDraw.cginc"
 
+			// See VPOShadowShift in VPOIndirect.cginc.
+			float4 _VPOShadowLightOrigin;
+
 			// Batch parameters: ripple distance, ripple frequency, and the ripple's
 			// vertical scale (0.4 for VPO/Piece, 1 for VPO/StaticRock).
 			float4 vert(uint vertexID : SV_VertexID, VPO_MULTI_DRAW_VISIBLE_INDEX(visibleIndex)) : SV_POSITION
@@ -48,6 +51,12 @@ Shader "Hidden/VPO/MultiDrawShadowCaster"
 					float shadowCos = dot(worldNormal, worldLight);
 					float shadowSine = sqrt(1.0 - shadowCos * shadowCos);
 					worldPosition.xyz -= worldNormal * (unity_LightShadowBias.z * shadowSine);
+				}
+
+				// After the normal offset, which reads the light's actual position.
+				if (_VPOShadowLightOrigin.w != 0.0)
+				{
+					worldPosition.xyz += _VPOShadowLightOrigin.xyz - _LightPositionRange.xyz;
 				}
 
 				return UnityApplyLinearShadowBias(mul(UNITY_MATRIX_VP, worldPosition));

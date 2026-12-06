@@ -24,12 +24,29 @@ struct VPOIndirectInstanceData
 	uint _VPOVisibleViewBase;
 	static uint vpoIndirectInstanceID;
 	static uint vpoOverrideIndex;
+	// xyz: the position a point light's shadow recording drew its cube faces
+	// from; w: 1 for those draws, 0 for every other.
+	float4 _VPOShadowLightOrigin;
 
 	uint VPOGetIndirectInstanceID(uint svInstanceID)
 	{
 		return svInstanceID;
 	}
 #endif
+
+// A point light's shadow recording keeps its face matrices while the light
+// moves, as LightFlicker moves it every frame. Translations commute, so moving
+// the casters by the light's offset from where the matrices were made, which
+// _LightPositionRange holds, puts them where the light's current faces would.
+// World positions that must not move, such as texture coordinates, subtract it.
+float3 VPOShadowShift()
+{
+	#if defined(UNITY_PROCEDURAL_INSTANCING_ENABLED) && defined(UNITY_PASS_SHADOWCASTER)
+		return _VPOShadowLightOrigin.w != 0.0 ? _VPOShadowLightOrigin.xyz - _LightPositionRange.xyz : 0.0;
+	#else
+		return 0.0;
+	#endif
+}
 
 void VPOSetupIndirect()
 {
@@ -42,6 +59,9 @@ void VPOSetupIndirect()
 		float4x4 worldToObject = _VPOInstanceData[sourceInstanceID].worldToObject;
 		vpoOverrideIndex = (uint)(worldToObject[3].x + 0.5);
 		worldToObject[3] = float4(0, 0, 0, 1);
+		float3 shadowShift = VPOShadowShift();
+		unity_ObjectToWorld._m03_m13_m23 += shadowShift;
+		worldToObject._m03_m13_m23 -= mul((float3x3)worldToObject, shadowShift);
 		unity_WorldToObject = worldToObject;
 	#endif
 }

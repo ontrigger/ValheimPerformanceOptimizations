@@ -76,7 +76,7 @@ public sealed partial class IndirectRenderer
 		shadowCascadeSpheresBuffer.SetData(shadowCascadeSpheresReset);
 		if (shadowReceiverMap.TryUpdate(camera, directionalLight, shadowVolume.ShadowFar))
 		{
-			InvalidateShadowRecordings();
+			InvalidateDirectionalShadowRecording();
 		}
 	}
 
@@ -106,7 +106,7 @@ public sealed partial class IndirectRenderer
 
 		shadowCommandBufferLight = directionalLight;
 		attachedShadowCascadeCount = shadowCascadeCount;
-		InvalidateShadowRecordings();
+		InvalidateDirectionalShadowRecording();
 	}
 
 	/// <param name="cullingMask">The directional light's.</param>
@@ -128,7 +128,7 @@ public sealed partial class IndirectRenderer
 		}
 
 		// copetimizations
-		if (recordedShadowVersion == shadowRecordingVersion &&
+		if (recordedShadowVersion == directionalShadowRecordingVersion &&
 		    recordedShadowCullingMask == cullingMask && recordedShadowBatches.SequenceEquals(batches))
 		{
 			return;
@@ -136,8 +136,9 @@ public sealed partial class IndirectRenderer
 
 		shadowBatchesScratch = recordedShadowBatches;
 		recordedShadowBatches = batches;
-		// The draw ranges are recorded into the command buffers, so a layout
-		// change re-records them.
+		// Every cascade multi-draws every multi-draw batch; a batch outside a
+		// cascade has no instances in its draw there. The draw ranges are
+		// recorded into the command buffers, so a layout change re-records them.
 		for (var cascadeIndex = 0; cascadeIndex < shadowCascadeCount; cascadeIndex += 1)
 		{
 			var commandBuffer = shadowCommandBuffers[cascadeIndex];
@@ -158,11 +159,8 @@ public sealed partial class IndirectRenderer
 			commandBuffer.EndSample(ShadowCascadeCommandBufferNames[cascadeIndex]);
 		}
 
-		recordedShadowVersion = shadowRecordingVersion;
+		recordedShadowVersion = directionalShadowRecordingVersion;
 		recordedShadowCullingMask = cullingMask;
-	#if DEBUG
-		shadowPreparationRerecordCount += 1;
-	#endif
 	}
 
 	// Culls every cascade's view, which are rows 1-4, right after the camera's.
@@ -192,9 +190,6 @@ public sealed partial class IndirectRenderer
 		shadowReceiverMap.Bind(commandBuffer, computeShader, kernel);
 		commandBuffer.SetComputeBufferParam(
 			computeShader, kernel, ShadowCascadeSpheresId, shadowCascadeSpheresBuffer);
-		commandBuffer.SetComputeBufferParam(
-			computeShader, kernel, CullDiagnosticsId, cullDiagnosticsBuffer);
-		commandBuffer.SetComputeIntParam(computeShader, CullDiagnosticsEnabledId, CullDiagnosticsEnabled);
 		commandBuffer.DispatchCompute(computeShader, kernel, shadowDispatchArgumentsBuffer, 0);
 		commandBuffer.EndSample("VPO Shadow Cull All");
 	}
@@ -258,9 +253,6 @@ public sealed partial class IndirectRenderer
 		renderParams.worldBounds = bounds;
 		ValidateShadowSubmission(bounds);
 		Graphics.RenderMeshIndirect(renderParams, runtimeBatch.Mesh, GetEmptyShadowArgumentsBuffer());
-	#if DEBUG
-		unityShadowSubmissionCount += 1;
-	#endif
 	}
 
 	private void EnsureShadowFixedBuffers()
@@ -290,7 +282,7 @@ public sealed partial class IndirectRenderer
 		{
 			hideFlags = HideFlags.HideAndDontSave,
 		};
-		InvalidateShadowRecordings();
+		InvalidateDirectionalShadowRecording();
 	}
 
 	private void UploadShadowBuffers(int instanceCount)
@@ -340,14 +332,11 @@ public sealed partial class IndirectRenderer
 
 		}
 
-		foreach (var buffer in localShadowBuffers)
-		{
-			DetachLocalShadowBuffer(buffer);
-		}
-
+		// CullViewsNow culls into the lights' rows.
+		ReleaseLocalShadowBuffers();
 		shadowCommandBufferLight = null;
 		attachedShadowCascadeCount = 0;
-		InvalidateShadowRecordings();
+		InvalidateDirectionalShadowRecording();
 	}
 
 	private void DisposeShadowCommandBuffers()

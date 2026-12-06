@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -57,6 +58,12 @@ internal static class MultiDraw
 	private static readonly int MaxDrawCountOffset = FieldOffset(nameof(NativeParams.MaxDrawCount));
 	private static readonly int IndexFormatOffset = FieldOffset(nameof(NativeParams.IndexFormat));
 	private static readonly int TopologyOffset = FieldOffset(nameof(NativeParams.Topology));
+	private static readonly int FlagsOffset = FieldOffset(nameof(NativeParams.Flags));
+	private static readonly int CountBufferOffset = FieldOffset(nameof(NativeParams.CountBuffer));
+	private static readonly int CountOffsetBytesOffset = FieldOffset(nameof(NativeParams.CountOffsetBytes));
+	// MDI_FLAG_GPU_COUNT: D3D12 and Vulkan draw as many as CountBuffer holds, up
+	// to MaxDrawCount; D3D11 ignores it and draws MaxDrawCount.
+	private const int GpuCountFlag = 1 << 1;
 
 	private static int FieldOffset(string field)
 	{
@@ -181,12 +188,33 @@ internal static class MultiDraw
 			GraphicsBuffer indexBuffer)
 		{
 			var pointer = Clear(index);
-			Marshal.WriteIntPtr(pointer, ArgsBufferOffset, arguments.GetNativeBufferPtr());
-			Marshal.WriteIntPtr(pointer, IndexBufferOffset, indexBuffer.GetNativeBufferPtr());
+			Marshal.WriteIntPtr(pointer, ArgsBufferOffset, GetNativePointer(arguments));
+			Marshal.WriteIntPtr(pointer, IndexBufferOffset, GetNativePointer(indexBuffer));
 			Marshal.WriteInt32(pointer, ArgsOffsetBytesOffset, firstDraw * GraphicsBuffer.IndirectDrawIndexedArgs.size);
 			Marshal.WriteInt32(pointer, MaxDrawCountOffset, drawCount);
 			Marshal.WriteInt32(pointer, IndexFormatOffset, 1);
 			Marshal.WriteInt32(pointer, TopologyOffset, (int)MeshTopology.Triangles);
+			return pointer;
+		}
+
+		/// <summary>
+		/// Writes a multi-draw of up to maxDrawCount draws whose count the GPU
+		/// writes to countBuffer at countOffsetBytes. D3D11 reads no count and
+		/// draws all maxDrawCount, so the draws past the count need no instances.
+		/// </summary>
+		internal IntPtr WriteCounted(
+			int index,
+			GraphicsBuffer arguments,
+			int firstDraw,
+			int maxDrawCount,
+			GraphicsBuffer indexBuffer,
+			GraphicsBuffer countBuffer,
+			int countOffsetBytes)
+		{
+			var pointer = Write(index, arguments, firstDraw, maxDrawCount, indexBuffer);
+			Marshal.WriteInt32(pointer, FlagsOffset, GpuCountFlag);
+			Marshal.WriteIntPtr(pointer, CountBufferOffset, GetNativePointer(countBuffer));
+			Marshal.WriteInt32(pointer, CountOffsetBytesOffset, countOffsetBytes);
 			return pointer;
 		}
 
@@ -196,8 +224,13 @@ internal static class MultiDraw
 		internal IntPtr WritePrepare(int index, GraphicsBuffer arguments)
 		{
 			var pointer = Clear(index);
-			Marshal.WriteIntPtr(pointer, ArgsBufferOffset, arguments.GetNativeBufferPtr());
+			Marshal.WriteIntPtr(pointer, ArgsBufferOffset, GetNativePointer(arguments));
 			return pointer;
+		}
+
+		internal IntPtr ParamsAt(int index)
+		{
+			return memory + index * ParamsSize;
 		}
 
 		// Zeroes the parameters at index, the fields' defaults, and returns them.
@@ -222,6 +255,19 @@ internal static class MultiDraw
 			memory = IntPtr.Zero;
 			capacity = 0;
 		}
+	}
+
+	private static readonly ConditionalWeakTable<GraphicsBuffer, StrongBox<IntPtr>> NativePointerByBuffer = new();
+
+	private static IntPtr GetNativePointer(GraphicsBuffer buffer)
+	{
+		if (!NativePointerByBuffer.TryGetValue(buffer, out var pointer))
+		{
+			pointer = new StrongBox<IntPtr>(buffer.GetNativeBufferPtr());
+			NativePointerByBuffer.Add(buffer, pointer);
+		}
+
+		return pointer.Value;
 	}
 
 	/// <summary>

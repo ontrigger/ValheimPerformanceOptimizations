@@ -8,148 +8,100 @@ namespace IndirectRendering;
 
 public sealed partial class IndirectRenderer
 {
-	private const int ShadowDiagnosticsFrameInterval = 300;
-	private const int CullDiagnosticsCameraOverflowIndex = 0;
-	private const int CullDiagnosticsShadowOverflowIndex = 1;
-	private const int CullDiagnosticsShadowVolumePassOffset = 2;
-	private const int CullDiagnosticsShadowReceiverCullOffset
-		= CullDiagnosticsShadowVolumePassOffset + MaxDirectionalCascades;
-	private const int CullDiagnosticsViewOverflowIndex
-		= CullDiagnosticsShadowReceiverCullOffset + MaxDirectionalCascades;
-	private const int CullDiagnosticsCount = CullDiagnosticsViewOverflowIndex + 1;
-#if DEBUG
-	private const int CullDiagnosticsEnabled = 1;
-#else
-	private const int CullDiagnosticsEnabled = 0;
-#endif
+	private const int DiagnosticsFrameInterval = 300;
 
 #if DEBUG
-	private readonly Vector4[] shadowCascadeSpheresReadback = new Vector4[ShadowCascadeSphereCaptureCount];
+	private int rerecordLogWindowFrame;
+	private int rerecordLogsInWindow;
 
-	private int nextShadowDiagnosticsFrame;
-
-	private int shadowPreparationRerecordCount;
-	private int unityShadowSubmissionCount;
-#endif
-	private int nextTopologyValidationFrame = 300;
-	// The cull kernels write to it, so it is bound in Release too, where
-	// _CullDiagnosticsEnabled is 0 and nothing reads it back.
-	private GraphicsBuffer cullDiagnosticsBuffer;
-	#if DEBUG
-	private readonly uint[] cullDiagnosticsReset = new uint[CullDiagnosticsCount];
-	private readonly uint[] cullDiagnosticsReadback = new uint[CullDiagnosticsCount];
-	private int nextCullDiagnosticsValidationFrame = 300;
-	#endif
-
-	private void EnsureCullDiagnosticsBuffer()
+	// Logs up to 20 of a light's recordings per 300 frames, with what made
+	// it record; see RecordLocalShadowDraws.
+	private void LogLocalShadowRecord(LocalShadowBuffer buffer, string reason)
 	{
-		if (cullDiagnosticsBuffer != null) { return; }
-
-		cullDiagnosticsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, CullDiagnosticsCount, sizeof(uint));
-		// New buffers are uninitialized, and the Debug validation can read it
-		// before any frame with instances has reset it.
-		cullDiagnosticsBuffer.SetData(new uint[CullDiagnosticsCount]);
-		InvalidateShadowRecordings();
-	}
-
-	[Conditional("DEBUG")]
-	private void LogShadowDiagnostics()
-	{
-	#if DEBUG
-		if (Time.frameCount < nextShadowDiagnosticsFrame)
+		if (Time.frameCount >= rerecordLogWindowFrame + DiagnosticsFrameInterval)
 		{
-			return;
+			rerecordLogWindowFrame = Time.frameCount;
+			rerecordLogsInWindow = 0;
 		}
 
-		nextShadowDiagnosticsFrame = Time.frameCount + ShadowDiagnosticsFrameInterval;
-		var eligibleBatchCount = 0;
-		var activeBatchCount = 0;
-		foreach (var runtimeBatch in runtimeBatches)
-		{
-			if (runtimeBatch.ShadowEligible)
-			{
-				eligibleBatchCount += 1;
-				activeBatchCount += runtimeBatch.RegisteredInstanceCount > 0 ? 1 : 0;
-			}
-		}
+		if (rerecordLogsInWindow >= 20) { return; }
 
-		var shadowVolumePasses =
-			$"{cullDiagnosticsReadback[CullDiagnosticsShadowVolumePassOffset]}," +
-			$"{cullDiagnosticsReadback[CullDiagnosticsShadowVolumePassOffset + 1]}," +
-			$"{cullDiagnosticsReadback[CullDiagnosticsShadowVolumePassOffset + 2]}," +
-			$"{cullDiagnosticsReadback[CullDiagnosticsShadowVolumePassOffset + 3]}";
-		var shadowReceiverCulls =
-			$"{cullDiagnosticsReadback[CullDiagnosticsShadowReceiverCullOffset]}," +
-			$"{cullDiagnosticsReadback[CullDiagnosticsShadowReceiverCullOffset + 1]}," +
-			$"{cullDiagnosticsReadback[CullDiagnosticsShadowReceiverCullOffset + 2]}," +
-			$"{cullDiagnosticsReadback[CullDiagnosticsShadowReceiverCullOffset + 3]}";
-		var capturedSpheres = "none";
-		if (shadowCascadeSpheresReadback[MaxDirectionalCascades].x == 1f)
-		{
-			capturedSpheres = string.Empty;
-			for (var index = 0; index < shadowCascadeCount; index += 1)
-			{
-				var sphere = shadowCascadeSpheresReadback[index];
-				capturedSpheres += $"{(index == 0 ? "" : "; ")}" +
-					$"({sphere.x:F1},{sphere.y:F1},{sphere.z:F1}) r={Mathf.Sqrt(sphere.w):F2}";
-			}
-		}
-
+		rerecordLogsInWindow += 1;
+		var light = buffer.Light;
 		Debug.Log(
-			$"IndirectRenderer shadow diagnostics: frame={Time.frameCount}, " +
-			$"cascades={shadowCascadeCount}, eligibleBatches={eligibleBatchCount}, " +
-			$"activeBatches={activeBatchCount}, " +
-			$"attached={attachedShadowCascadeCount != 0}, " +
-			$"cameraSubmissions={cameraSubmissionCount}, managedShadowSubmissions={unityShadowSubmissionCount}, " +
-			$"batchCells={batchCells.CellCount}, " +
-			$"instanceSlots={instanceSlots.HighWaterMark}, liveInstances={instanceSlots.LiveCount}, " +
-			$"preparationRerecords={shadowPreparationRerecordCount}, " +
-			$"volumePasses={shadowVolumePasses}, receiverCulls={shadowReceiverCulls}, " +
-			$"capturedSpheres={capturedSpheres}.");
-		shadowPreparationRerecordCount = 0;
-	#endif
+			$"IndirectRenderer local shadow record: frame={Time.frameCount}, light={light.name} " +
+			$"({light.type}, id {light.GetInstanceID()}, pos {light.transform.position:F2}): {reason}");
 	}
 
-	[Conditional("DEBUG")]
-	private void PrepareCullDiagnostics(int instanceCount)
+	// The checks that made a light record every face.
+	private string DescribeFullLocalShadowRecord(
+		LocalShadowBuffer buffer,
+		int cullingMask,
+		float range,
+		float near)
 	{
-	#if DEBUG
-		if (Time.frameCount >= nextCullDiagnosticsValidationFrame)
+		var reasons = new System.Text.StringBuilder("all faces:");
+		if (buffer.RecordedVersion != localShadowRecordingVersion)
 		{
-			ValidateCullDiagnostics();
-			nextCullDiagnosticsValidationFrame = Time.frameCount + ShadowDiagnosticsFrameInterval;
+			reasons.Append($" version {buffer.RecordedVersion}->{localShadowRecordingVersion}");
 		}
 
-		if (instanceCount == 0)
+		if (buffer.RecordedCullingMask != cullingMask)
 		{
-			return;
+			reasons.Append($" mask {buffer.RecordedCullingMask}->{cullingMask}");
 		}
 
-		cullDiagnosticsBuffer.SetData(cullDiagnosticsReset);
-	#endif
+		if (buffer.RecordedRange != range)
+		{
+			reasons.Append($" range {buffer.RecordedRange:R}->{range:R}");
+		}
+
+		if (buffer.RecordedNear != near)
+		{
+			reasons.Append($" near {buffer.RecordedNear:R}->{near:R}");
+		}
+
+		return reasons.ToString();
 	}
+#endif
+	private int nextTopologyValidationFrame = DiagnosticsFrameInterval;
+	private int nextVisibleRangeValidationFrame = DiagnosticsFrameInterval;
 
 	[Conditional("DEBUG")]
-	private void ValidateCullDiagnostics()
+	private void ValidateVisibleRangesPeriodically()
 	{
-	#if DEBUG
-		if (cullDiagnosticsBuffer == null)
+		if (Time.frameCount < nextVisibleRangeValidationFrame) { return; }
+
+		nextVisibleRangeValidationFrame = Time.frameCount + DiagnosticsFrameInterval;
+		var batchCount = runtimeBatches.Count;
+		var rowCount = Mathf.Min(viewRowCount, allocatedViewCapacity);
+		if (indirectArgumentsBuffer == null || batchCount == 0 || rowCount == 0) { return; }
+
+		var arguments = new uint[rowCount * batchCount * IndirectArgumentWordCount];
+		indirectArgumentsBuffer.GetData(arguments, 0, 0, arguments.Length);
+		var overflowCount = 0;
+		var details = new System.Text.StringBuilder();
+		for (var row = 0; row < rowCount; row += 1)
 		{
-			return;
+			for (var batchIndex = 0; batchIndex < batchCount; batchIndex += 1)
+			{
+				var count = arguments[(row * batchCount + batchIndex) * IndirectArgumentWordCount + 1];
+				var runtimeBatch = runtimeBatches[batchIndex];
+				if (count <= runtimeBatch.VisibleCapacity) { continue; }
+
+				overflowCount += 1;
+				if (overflowCount > 12) { continue; }
+
+				details.Append(
+					$" row{row}/batch{batchIndex} ({(runtimeBatch.Mesh ? runtimeBatch.Mesh.name : "null")}): " +
+					$"count={count} capacity={runtimeBatch.VisibleCapacity} registered={runtimeBatch.RegisteredInstanceCount};");
+			}
 		}
 
-		cullDiagnosticsBuffer.GetData(cullDiagnosticsReadback);
-		shadowCascadeSpheresBuffer?.GetData(shadowCascadeSpheresReadback);
 		Debug.Assert(
-			cullDiagnosticsReadback[CullDiagnosticsCameraOverflowIndex] == 0,
-			"Camera culling visible-range overflow detected.");
-		Debug.Assert(
-			cullDiagnosticsReadback[CullDiagnosticsShadowOverflowIndex] == 0,
-			"Shadow culling visible-range overflow detected.");
-		Debug.Assert(
-			cullDiagnosticsReadback[CullDiagnosticsViewOverflowIndex] == 0,
-			"View culling visible-range overflow detected.");
-	#endif
+			overflowCount == 0,
+			$"IndirectRenderer visible-range overflows: frame={Time.frameCount}, rows={rowCount}, " +
+			$"batches={batchCount}, overflowingDraws={overflowCount},{details}");
 	}
 
 	[Conditional("DEBUG")]
@@ -173,7 +125,7 @@ public sealed partial class IndirectRenderer
 			return;
 		}
 
-		nextTopologyValidationFrame = Time.frameCount + 300;
+		nextTopologyValidationFrame = Time.frameCount + DiagnosticsFrameInterval;
 		Debug.Assert(
 			runtimeBatches.Count <= BatchDefinitions.Count,
 			"Runtime batches outnumber the batch definitions.");

@@ -14,15 +14,12 @@ public sealed partial class IndirectRenderer
 	// volume; view i's row is FixedViewCount + i, so rows index like the draws.
 	private const int DirectionalShadowCullRow = 1;
 
-	private const int ShadowCasterCullFlag = 1;
-	private const int MultiDrawCasterCullFlag = 2;
-
 	private BatchCellGrid batchCells;
 
 	private NativeArray<BatchCullView> batchCullViews;
 	private NativeArray<float4> batchCullPlanes;
-	private NativeArray<byte> batchCullFlags;
-	private byte[] batchCullFlagsSource = [];
+	private NativeArray<BatchCullFlags> batchCullFlags;
+	private BatchCullFlags[] batchCullFlagsSource = [];
 	// The lowest batch whose flags changed or that was added since the last
 	// upload; see MarkBatchCullFlagsDirty.
 	private int batchCullFlagsDirtyStart;
@@ -36,16 +33,13 @@ public sealed partial class IndirectRenderer
 	private int culledBatchCount;
 	private int culledRowCount;
 	private BatchDraw[] viewDrawsScratch = [];
-#if DEBUG
-	private int cameraSubmissionCount;
-#endif
 
 	/// <summary>
 	/// Starts culling the batches for the camera, the directional shadows and
 	/// the collected views, or with viewsOnly, the collected views alone. Call
 	/// after the views are collected. While multiDrawActive, the directional shadows
 	/// and the shadowed lights' views leave their multi-draw casters out of
-	/// their draws; see PrepareMultiDrawCasters.
+	/// their draws; see TryPrepareMultiDrawCasters.
 	/// </summary>
 	private void ScheduleBatchCull(bool viewsOnly = false)
 	{
@@ -59,20 +53,20 @@ public sealed partial class IndirectRenderer
 
 		var fixedCullViewCount = viewsOnly ? 0 : 2;
 		var cullViewCount = fixedCullViewCount + views.Count;
-		var rowCount = FixedViewCount + views.Count;
+		var rowCount = viewRowCount;
 		batchCullViews.EnsureCapacity(cullViewCount);
 		batchCullPlanes.EnsureCapacity(cameraFrustumPlanes.Length + DirectionalShadowVolume.MaxPlanes + views.Count * 6);
 		batchDraws.EnsureCapacity(rowCount * batchCount);
 		batchDrawCounts.EnsureCapacity(rowCount);
 		rowBounds.EnsureCapacity(rowCount);
 		UploadBatchCullFlags(batchCount);
-		for (var row = 0; row < FixedViewCount; row += 1)
+		for (var row = 0; row < rowCount; row += 1)
 		{
 			batchDrawCounts[row] = 0;
 			rowBounds[row] = new BatchDraw { BatchIndex = -1 };
 		}
 
-		var excludedFlags = multiDrawActive ? MultiDrawCasterCullFlag : 0;
+		var excludedFlags = multiDrawActive ? BatchCullFlags.MultiDrawCaster : BatchCullFlags.None;
 		var lodOrigin = (Vector3)cameraLodParameters;
 		var lodScale = cameraLodParameters.w;
 		var planeCount = 0;
@@ -82,13 +76,13 @@ public sealed partial class IndirectRenderer
 				cameraFrustumPlanes, cameraFrustumPlanes.Length, lodOrigin, lodScale, 0, 0, 0, ref planeCount);
 			batchCullViews[1] = CreateCullView(
 				shadowVolume.Planes, shadowVolume.PlaneCount, lodOrigin, lodScale, DirectionalShadowCullRow,
-				ShadowCasterCullFlag, excludedFlags, ref planeCount);
+				BatchCullFlags.ShadowCaster, excludedFlags, ref planeCount);
 		}
 
 		for (var index = 0; index < views.Count; index += 1)
 		{
 			var view = views[index];
-			var viewPlaneCount = view.HasFrustum ? ViewPlaneCount : 0;
+			var viewPlaneCount = view.HasFrustum && !view.BatchCullSphereOnly ? ViewPlaneCount : 0;
 			for (var plane = 0; plane < viewPlaneCount; plane += 1)
 			{
 				var frustumPlane = viewFrustumPlanes[index * ViewPlaneCount + plane];
@@ -102,13 +96,13 @@ public sealed partial class IndirectRenderer
 				sphere.w += view.CullPadding;
 			}
 
-			var isShadowedLight = !viewsOnly && index < shadowedLightViews.Count;
+			var isShadowedLight = !viewsOnly && index < shadowedLightViewMasks.Count;
 			batchCullViews[fixedCullViewCount + index] = new BatchCullView
 			{
-				Sphere = sphere, LodOrigin = view.LodOrigin, LodScale = view.LodScale,
-				PlaneStart = planeCount, PlaneCount = viewPlaneCount, Row = FixedViewCount + index,
-				RequiredFlags = view.ShadowCastersOnly ? ShadowCasterCullFlag : 0,
-				ExcludedFlags = isShadowedLight ? excludedFlags : 0,
+				Sphere = sphere, LodOrigin = view.LodOrigin, LodScale = view.LodScale, LodPadding = view.LodPadding,
+				PlaneStart = planeCount, PlaneCount = viewPlaneCount, Row = viewRows[index],
+				RequiredFlags = view.ShadowCastersOnly ? BatchCullFlags.ShadowCaster : BatchCullFlags.None,
+				ExcludedFlags = isShadowedLight ? excludedFlags : BatchCullFlags.None,
 			};
 			planeCount += viewPlaneCount;
 		}
@@ -150,12 +144,12 @@ public sealed partial class IndirectRenderer
 		for (var batchIndex = start; batchIndex < batchCount; batchIndex += 1)
 		{
 			var runtimeBatch = runtimeBatches[batchIndex];
-			batchCullFlagsSource[batchIndex] = (byte)(
-				(runtimeBatch.ShadowEligible ? ShadowCasterCullFlag : 0) |
-				(runtimeBatch.MultiDrawCaster ? MultiDrawCasterCullFlag : 0));
+			batchCullFlagsSource[batchIndex] =
+				(runtimeBatch.ShadowEligible ? BatchCullFlags.ShadowCaster : BatchCullFlags.None) |
+				(runtimeBatch.MultiDrawCaster ? BatchCullFlags.MultiDrawCaster : BatchCullFlags.None);
 		}
 
-		NativeArray<byte>.Copy(batchCullFlagsSource, start, batchCullFlags, start, batchCount - start);
+		NativeArray<BatchCullFlags>.Copy(batchCullFlagsSource, start, batchCullFlags, start, batchCount - start);
 		batchCullFlagsDirtyStart = batchCount;
 	}
 
@@ -165,8 +159,8 @@ public sealed partial class IndirectRenderer
 		Vector3 lodOrigin,
 		float lodScale,
 		int row,
-		int requiredFlags,
-		int excludedFlags,
+		BatchCullFlags requiredFlags,
+		BatchCullFlags excludedFlags,
 		ref int planeStart)
 	{
 		for (var index = 0; index < planeCount; index += 1)

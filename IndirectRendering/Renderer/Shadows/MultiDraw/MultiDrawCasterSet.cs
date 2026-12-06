@@ -44,6 +44,7 @@ internal sealed class MultiDrawCasterSet
 	private bool dirty;
 	private GraphicsBuffer batchParameterBuffer;
 	private GraphicsBuffer batchBuffer;
+	private GraphicsBuffer slotByBatchBuffer;
 
 	internal MultiDrawCasterSet(MultiDrawCasterResolver resolver)
 	{
@@ -57,6 +58,13 @@ internal sealed class MultiDrawCasterSet
 	internal int BatchCount { get; private set; }
 	internal GraphicsBuffer BatchBuffer => batchBuffer;
 	internal GraphicsBuffer BatchParameterBuffer => batchParameterBuffer;
+	// Per batch, as of the last TryUpload: its slot, with its group in the
+	// top MultiDrawGroupShift bits, or MultiDrawSlotNone; see
+	// PieceFrustumCull.compute's AppendLocalMultiDraw.
+	internal GraphicsBuffer SlotByBatchBuffer => slotByBatchBuffer;
+	internal int MappedBatchCount { get; private set; }
+	private const uint MultiDrawSlotNone = 0xFFFFFFFFu;
+	private const int MultiDrawGroupShift = 24;
 
 	/// <summary>
 	/// Checks the batches added since the last scan, and sets MultiDrawCaster
@@ -130,11 +138,30 @@ internal sealed class MultiDrawCasterSet
 
 		var batches = batchesScratch;
 		batches.Clear();
-		foreach (var group in groups)
+		var packedSlotByBatchIndex = new uint[batchParameters.Count];
+		for (var batchIndex = 0; batchIndex < packedSlotByBatchIndex.Length; batchIndex += 1)
 		{
-			group.FirstBatch = batches.Count;
-			batches.AddRange(group.Batches);
+			packedSlotByBatchIndex[batchIndex] = MultiDrawSlotNone;
 		}
+
+		for (var groupIndex = 0; groupIndex < groups.Count; groupIndex += 1)
+		{
+			var group = groups[groupIndex];
+			group.FirstBatch = batches.Count;
+			foreach (var batch in group.Batches)
+			{
+				packedSlotByBatchIndex[batch.BatchIndex] = (uint)batches.Count | ((uint)groupIndex << MultiDrawGroupShift);
+				batches.Add(batch);
+			}
+		}
+
+		GraphicsBufferX.Release(ref slotByBatchBuffer);
+		slotByBatchBuffer = new GraphicsBuffer(
+			GraphicsBuffer.Target.Structured,
+			Mathf.Max(1, packedSlotByBatchIndex.Length),
+			sizeof(uint));
+		slotByBatchBuffer.SetData(packedSlotByBatchIndex);
+		MappedBatchCount = packedSlotByBatchIndex.Length;
 
 		BatchCount = batches.Count;
 		batchBuffer = new GraphicsBuffer(
@@ -147,6 +174,8 @@ internal sealed class MultiDrawCasterSet
 
 	internal void Release()
 	{
+		MappedBatchCount = 0;
+		GraphicsBufferX.Release(ref slotByBatchBuffer);
 		geometryBuffer.Release();
 		GraphicsBufferX.Release(ref batchParameterBuffer);
 		GraphicsBufferX.Release(ref batchBuffer);
