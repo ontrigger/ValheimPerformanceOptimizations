@@ -97,11 +97,6 @@ The full list of changes is in `CHANGELOG.md`.
 3. Copy the `valheim_Data` folder from the zip into your Valheim folder.
 4. Start the game.
 
-### Updating from 1.x
-
-Version 2.0 moved its files into `BepInEx/plugins/VPO`. Delete the old `ValheimPerformanceOptimizations.dll`,
-`ValheimPerformanceOptimizations.pdb` and `VPOBurst_*` files from `BepInEx/plugins` before installing.
-
 ## Configuration
 
 The config is stored in `BepInEx/config/dev.ontrigger.vpo.cfg`. It is created the first time you start the game.

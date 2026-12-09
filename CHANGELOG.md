@@ -1,3 +1,9 @@
+# Changes in 2.4.0
+
+* Made VPO visuals more in line with vanilla
+* Fixed potential performance regression in ZoneSystem
+* Improved shadow rendering performance by ~1ms 
+
 # Changes in 2.3.0
 
 * Updated to support Valheim version 1.0.30
