@@ -155,6 +155,10 @@ public sealed partial class IndirectRenderer
 		var drawCount = CopyViewDraws(viewIndex, ref viewDrawsScratch);
 		var draws = viewDrawsScratch;
 		var drawStart = viewIndex * runtimeBatches.Count;
+		var cameraTransform = camera.transform;
+		var cameraPosition = cameraTransform.position;
+		var cameraForward = cameraTransform.forward;
+		var minSortDistance = camera.nearClipPlane + 0.1f;
 		var submittedCount = 0;
 		for (var index = 0; index < drawCount; index += 1)
 		{
@@ -162,7 +166,7 @@ public sealed partial class IndirectRenderer
 			var runtimeBatch = runtimeBatches[batchIndex];
 			var renderParams = shadowsOnly ? runtimeBatch.ShadowRenderParams : runtimeBatch.CameraRenderParams;
 			renderParams.worldBounds = viewIndex == 0
-				? GetNearestPointSortBounds(draws[index].Bounds, camera)
+				? GetNearestPointSortBounds(draws[index].Bounds, cameraPosition, cameraForward, minSortDistance)
 				: draws[index].Bounds;
 			renderParams.camera = camera;
 			renderParams.matProps = GetViewMaterialProperties(runtimeBatch, viewIndex);

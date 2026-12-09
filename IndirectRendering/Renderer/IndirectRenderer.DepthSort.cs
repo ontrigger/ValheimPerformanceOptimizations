@@ -69,10 +69,10 @@ public sealed partial class IndirectRenderer
 	// rendering super early and not getting early-z by terrain and co
 	// this returns a tiny box in front of the camera at the distance of bounds' nearest point,
 	// so the draw sorts by its nearest instances.
-	private static Bounds GetNearestPointSortBounds(Bounds bounds, Camera camera)
+	private static Bounds GetNearestPointSortBounds(
+		Bounds bounds, Vector3 cameraPosition, Vector3 cameraForward, float minDistance)
 	{
-		var transform = camera.transform;
-		var distance = Mathf.Max(Mathf.Sqrt(bounds.SqrDistance(transform.position)), camera.nearClipPlane + 0.1f);
-		return new Bounds(transform.position + transform.forward * distance, Vector3.one * 0.01f);
+		var distance = Mathf.Max(Mathf.Sqrt(bounds.SqrDistance(cameraPosition)), minDistance);
+		return new Bounds(cameraPosition + cameraForward * distance, Vector3.one * 0.01f);
 	}
 }
