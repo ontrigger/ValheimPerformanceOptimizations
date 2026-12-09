@@ -119,7 +119,6 @@ public sealed partial class IndirectRenderer
 		var batches = shadowBatchesScratch;
 		CollectDrawKeys(DirectionalShadowCullRow, batches);
 
-		// copetimizations
 		if (recordedShadowVersion == directionalShadowRecordingVersion &&
 		    recordedShadowCullingMask == directionalCullingMask && recordedShadowBatches.SequenceEquals(batches))
 		{
@@ -210,8 +209,6 @@ public sealed partial class IndirectRenderer
 		commandBuffer.EndSample("VPO Shadow Cascade Capture");
 	}
 
-	// The directional row covers the casters of every cascade, so a batch
-	// outside this cascade has no instances in its draw and draws nothing.
 	// batches holds draw keys; see CollectDrawKeys.
 	private void RecordCascadeDraws(CommandBuffer commandBuffer, int viewIndex, List<int> batches)
 	{

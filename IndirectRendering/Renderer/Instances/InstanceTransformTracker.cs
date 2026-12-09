@@ -61,9 +61,6 @@ internal sealed class InstanceTransformTracker : IDisposable
 		trackedCount += 1;
 	}
 
-	/// <summary>
-	/// Returns the slot's data as it was tracked.
-	/// </summary>
 	internal InstanceSlot Untrack(int slot)
 	{
 		var data = slots[slot];
@@ -87,9 +84,8 @@ internal sealed class InstanceTransformTracker : IDisposable
 	}
 
 	/// <summary>
-	/// Drains the components that moved since the last call and returns the
-	/// first count elements: one per slot of a tracked component. The array is
-	/// valid until the next call.
+	/// The first count elements are the moved slots; the array is valid until the
+	/// next call.
 	/// </summary>
 	internal NativeArray<MovedInstance> Collect(out int count)
 	{

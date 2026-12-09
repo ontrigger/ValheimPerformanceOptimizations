@@ -6,12 +6,13 @@ using UnityEngine.Rendering;
 
 namespace IndirectRendering;
 
-// The shadow passes' native multi-draws. Every view has a row of multi-draw
-// arguments, laid out like the indirect arguments: draw
-// v * multiDrawCasters.BatchCount + s is slot s of the caster batches in view
-// v, and each caster group draws its slots. PrepareMultiDrawArguments fills a
-// view's row from its cull: for the cascades in their shadow pass, for the
-// local shadow lights right after the view cull.
+// The shadow passes' native multi-draws, which work around the cost of Unity
+// executing shadow-draw command buffers, where many per-draw calls are slow.
+// Every view has a row of multi-draw arguments, laid out like the indirect
+// arguments: draw v * multiDrawCasters.BatchCount + s is slot s of the caster
+// batches in view v, and each caster group draws its slots.
+// PrepareMultiDrawArguments fills a view's row from its cull: for the cascades
+// in their shadow pass, for the local shadow lights right after the view cull.
 public sealed partial class IndirectRenderer
 {
 	private static readonly int MultiDrawBatchesId = Shader.PropertyToID("_MultiDrawBatches");
@@ -72,7 +73,6 @@ public sealed partial class IndirectRenderer
 		InvalidateShadowRecordings();
 	}
 
-	/// <returns>Whether this frame's shadows draw their multi-draw batches through native multi-draw.</returns>
 	private bool TryPrepareMultiDrawCasters()
 	{
 		if (!MultiDraw.Supported || !multiDrawCasters.HasResolver) { return false; }
@@ -142,7 +142,6 @@ public sealed partial class IndirectRenderer
 		InvalidateShadowRecordings();
 	}
 
-	// Prepares the local shadow lights' rows
 	private void PrepareLocalMultiDraws()
 	{
 		if (!multiDrawActive || localShadowRows.End == 0) { return; }
@@ -163,9 +162,8 @@ public sealed partial class IndirectRenderer
 		Profiler.EndSample();
 	}
 
-	// Records the dispatch that prepares the cascades' rows, then the barriers
-	// before their multi-draws. It runs outside a render pass, so a shadow map
-	// pass splits where it is recorded.
+	// The dispatch runs outside a render pass, so a shadow map pass splits where
+	// it is recorded.
 	private void RecordCascadeMultiDrawPrepare(CommandBuffer commandBuffer)
 	{
 		var computeShader = shaders.FrustumCullShader;

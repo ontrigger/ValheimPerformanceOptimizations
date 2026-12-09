@@ -4,14 +4,13 @@
 
 #include "VPOCullShared.cginc"
 
-// The depth sorts order each batch's visible range in a view nearest-first,
-// after its cull, so a draw's instances reach the depth test front to back
-// like Unity's own instanced batches: the culls' group atomics leave them in
-// arbitrary order, and hidden layers of dense alpha-tested foliage then get
-// shaded. One group per batch and view sorts its range by depth bucket: it
-// counts the buckets in groupshared, prefixes them and scatters back through
-// _DepthSortScratch, which mirrors _VisibleInstanceIndices' layout. Order
-// within a bucket is arbitrary.
+// Depth sorts order each batch's visible range nearest-first after its cull, so
+// a draw's instances reach the depth test front to back like Unity's own
+// instanced batches. The culls' group atomics leave them in arbitrary order, and
+// hidden layers of dense alpha-tested foliage then get shaded. Each group
+// counting-sorts its range into depth buckets, scattering through
+// _DepthSortScratch, which mirrors _VisibleInstanceIndices' layout. Order within
+// a bucket is arbitrary.
 #define DEPTH_SORT_BUCKET_COUNT 32
 // Instance indices stay below 2^27; the bucket rides in the top 5 bits.
 #define DEPTH_SORT_BUCKET_SHIFT 27u

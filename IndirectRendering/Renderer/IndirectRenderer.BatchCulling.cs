@@ -21,8 +21,8 @@ public sealed partial class IndirectRenderer
 	private NativeArray<float4> batchCullPlanes;
 	private NativeArray<BatchCullFlags> batchCullFlags;
 	private BatchCullFlags[] batchCullFlagsSource = [];
-	// Per batch: its multi-draw group, which the views that leave it out of
-	// their draws draw it in; -1 for none.
+	// Per batch: its multi-draw group, drawn as a group by the views that leave
+	// the batch out; -1 for none.
 	private NativeArray<int> batchCullGroups;
 	private int[] batchCullGroupsSource = [];
 	private NativeArray<int> batchCullLayerBits;

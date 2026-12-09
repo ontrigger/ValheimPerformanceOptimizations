@@ -9,7 +9,7 @@ namespace IndirectRendering;
 /// The shadow casting batches that the resolver gives a caster material, with
 /// triangle meshes that have normals, grouped by caster material so each
 /// group draws through one native multi-draw per light; see MultiDraw and
-/// CasterGeometry.
+/// CasterGeometryBuffer.
 /// </summary>
 internal sealed class MultiDrawCasterSet
 {

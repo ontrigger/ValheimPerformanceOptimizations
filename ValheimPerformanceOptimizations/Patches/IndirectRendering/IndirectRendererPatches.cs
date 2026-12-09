@@ -269,7 +269,7 @@ internal static class IndirectRendererPatches
 			out _);
 	}
 
-	// Fish hides itself in an extremely retarded way, handle it here
+	// Fish hides itself through SetVisible, which the batched prefab does not see; mirror it here.
 	[HarmonyPatch(typeof(Fish), nameof(Fish.SetVisible))]
 	[HarmonyPostfix]
 	private static void FishSetVisiblePostfix(Fish __instance, bool visible)

@@ -383,7 +383,7 @@ public sealed partial class IndirectRenderer : IDisposable
 	}
 
 	/// <summary>
-	/// T must be the struct of the store from CreateOverrideStore.
+	/// T must be the struct of the InstanceOverrideStore passed to the constructor.
 	/// </summary>
 	public void UpdateOverride<T>(int overrideIndex, in T data) where T : struct
 	{

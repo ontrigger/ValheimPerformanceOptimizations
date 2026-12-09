@@ -181,13 +181,8 @@ internal static class MultiDraw
 
 		/// <summary>
 		/// Writes a multi-draw of drawCount draws and returns its parameters, to
-		/// record with Record.
+		/// record with Record. The index buffer must hold 32-bit triangle indices.
 		/// </summary>
-		/// <param name="index">The slot in this block.</param>
-		/// <param name="arguments">Indexed indirect draw arguments.</param>
-		/// <param name="firstDraw">The first draw's index in arguments.</param>
-		/// <param name="drawCount">How many draws of arguments to run.</param>
-		/// <param name="indexBuffer">32-bit triangle list indices.</param>
 		internal IntPtr Write(
 			int index,
 			GraphicsBuffer arguments,
@@ -239,9 +234,6 @@ internal static class MultiDraw
 			Marshal.WriteInt32(memory + index * ParamsSize, MaxDrawCountOffset, maxDrawCount);
 		}
 
-		/// <summary>
-		/// Writes the parameters of RecordPrepare for arguments.
-		/// </summary>
 		internal IntPtr WritePrepare(int index, GraphicsBuffer arguments)
 		{
 			var pointer = Clear(index);
@@ -254,7 +246,7 @@ internal static class MultiDraw
 			return memory + index * ParamsSize;
 		}
 
-		// Zeroes the parameters at index, the fields' defaults, and returns them.
+		// Zero is every field's default, so Flags and CountBuffer stay unset.
 		private IntPtr Clear(int index)
 		{
 			var pointer = memory + index * ParamsSize;
@@ -292,10 +284,9 @@ internal static class MultiDraw
 	}
 
 	/// <summary>
-	/// Makes what the GPU wrote to the arguments buffer that
-	/// ParamsBlock.WritePrepare wrote to parameters visible to the multi-draws
-	/// that read it. Record after the writes and before the multi-draws. Vulkan
-	/// needs it, and records it outside any render pass; D3D does nothing.
+	/// Makes GPU writes to the arguments buffer visible to the multi-draws that
+	/// read it. Record after the writes and before the multi-draws. Vulkan
+	/// needs it and records it outside any render pass; D3D does nothing.
 	/// </summary>
 	internal static void RecordPrepare(CommandBuffer commandBuffer, IntPtr parameters)
 	{
@@ -303,8 +294,7 @@ internal static class MultiDraw
 	}
 
 	/// <summary>
-	/// Records the multi-draw that ParamsBlock.Write wrote to parameters, with
-	/// the index buffer it was written with.
+	/// indexBuffer must be the buffer the parameters were written with.
 	/// </summary>
 	internal static void Record(
 		CommandBuffer commandBuffer,

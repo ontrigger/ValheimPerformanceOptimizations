@@ -966,12 +966,12 @@ uint _MultiDrawFirstView;
 groupshared uint multiDrawGroupFirstSlots[MULTI_DRAW_MAX_GROUPS];
 groupshared uint multiDrawGroupDrawCounts[MULTI_DRAW_MAX_GROUPS];
 
-// One thread group per view, from _MultiDrawFirstView on, after the view's
-// cull. Each group's batches with instances in the view are packed at the start of the group's draws, and
-// _MultiDrawCounts gets how many, so the multi-draws skip the empty ones. The
-// rest of the group's draws get no instances, for D3D11, which draws up to
-// the multi-draw's most draws. A draw's startInstance is its batch's visible
-// offset; the view base comes from the multi-draw's material properties.
+// One thread group per view, from _MultiDrawFirstView on, after the view's cull.
+// Each group's batches with instances in the view are packed at the start of the
+// group's draws, and _MultiDrawCounts gets how many, so the multi-draws skip the
+// empty ones. The rest of the group's draws get no instances, for D3D11, which
+// draws up to the multi-draw's most draws. A draw's startInstance is its batch's
+// visible offset; the view base comes from the multi-draw's material properties.
 [numthreads(MULTI_DRAW_PREPARE_GROUP_SIZE, 1, 1)]
 void PrepareMultiDrawArguments(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 {
@@ -1153,7 +1153,6 @@ void ScatterInstances(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_Group
 	_ScatterOutputInstances[slot] = _ScatterInstances[index];
 }
 
-// Copies the first _ScatterCount instances into a grown buffer.
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void CopyInstances(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 {

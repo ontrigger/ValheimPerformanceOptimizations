@@ -4,9 +4,8 @@ using System.Collections.Generic;
 namespace IndirectRendering.Collections;
 
 /// <summary>
-/// Stores values densely while exposing stable index-plus-generation handles.
-/// Removing an item uses swap-back and therefore never shifts the remaining
-/// dense values.
+/// Dense value storage behind generational handles. Remove swaps the last dense
+/// value into the hole, so DenseValues stays contiguous and nothing else shifts.
 /// </summary>
 internal sealed class GenerationalSparseSet<T>
 {
@@ -157,9 +156,6 @@ internal sealed class GenerationalSparseSet<T>
 		freeHead = sparseSlots.Count == 0 ? -1 : 0;
 	}
 
-	/// <summary>
-	/// Checks all bidirectional mappings and the embedded free list.
-	/// </summary>
 	internal void Validate()
 	{
 		var freeEntries = new bool[sparseSlots.Count];

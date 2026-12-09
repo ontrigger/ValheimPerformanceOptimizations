@@ -21,7 +21,6 @@ internal sealed class DirectionalShadowVolume
 	// Planes as (normal, distance), the layout the shadow cull reads.
 	internal Vector4[] EncodedPlanes { get; } = new Vector4[MaxPlanes];
 	internal int PlaneCount { get; private set; }
-	// The distance the volume was cut at.
 	internal float ShadowFar { get; private set; }
 
 	internal void Build(Camera camera, Light directionalLight)
@@ -55,7 +54,6 @@ internal sealed class DirectionalShadowVolume
 		var extrusionDirection = -directionalLight.transform.forward;
 		var planeCount = 0;
 
-		// Keep receiver-frustum faces that do not oppose the caster extrusion.
 		TryAddReceiverFace(0, 1, 2, center, extrusionDirection, ref planeCount);
 		TryAddReceiverFace(4, 7, 6, center, extrusionDirection, ref planeCount);
 		TryAddReceiverFace(0, 4, 5, center, extrusionDirection, ref planeCount);

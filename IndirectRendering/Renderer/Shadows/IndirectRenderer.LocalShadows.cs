@@ -21,8 +21,8 @@ public sealed partial class IndirectRenderer
 
 	private const int PointShadowFaceCount = 6;
 
-	// A light's views record the casters this far beyond what they see, so as
-	// to not rerecord every frame; see RecordLocalShadowDraws.
+	// A light's views record casters this far beyond what they see, so they don't
+	// re-record every frame; see RecordLocalShadowDraws.
 	private const float LocalShadowMoveMargin = 1f;
 	// The same for the camera, which picks the casters' LODs.
 	private const float LocalShadowCameraMargin = 4f;
@@ -82,12 +82,12 @@ public sealed partial class IndirectRenderer
 
 	private GraphicsBuffer emptyShadowArgumentsBuffer;
 
-	// A spot light's Buffer runs in its one shadow pass
-	// and draws its one face. A point light's FaceBuffers run after Unity
-	// rendered all six faces, behind Buffer with the multi-draw barriers, and
-	// each draws its face itself: buffers in Unity's face passes would make
-	// Unity copy the light's own casters for each of them. Each face records
-	// on its own; see RecordLocalShadowDraws.
+	// Point lights attach their buffers once per light at AfterShadowMap rather
+	// than in Unity's per-face shadow passes: a buffer in each face pass makes
+	// Unity copy the light's casters for every face. So a point light's
+	// FaceBuffers run after all six faces, behind Buffer's multi-draw barriers,
+	// and each draws its own face; see RecordLocalShadowDraws. A spot light's
+	// Buffer runs in its one shadow pass.
 	private sealed class LocalShadowBuffer
 	{
 		internal readonly CommandBuffer Buffer = new() { name = "VPO Indirect Local Shadow Draws" };
@@ -124,8 +124,8 @@ public sealed partial class IndirectRenderer
 
 	private sealed class LocalShadowView
 	{
-		// ascending sorted. a means either a normal batch index 
-		// or a multidraw group index
+		// Sorted ascending. Keys are batch indices, or ~group for a multi-draw
+		// group, which sorts first.
 		internal List<int> RecordedDraws = new();
 		// The view's multi-draws; see RecordMultiDraws.
 		internal readonly MultiDrawPass MultiDraw = new();
@@ -135,8 +135,6 @@ public sealed partial class IndirectRenderer
 		internal readonly Plane[] LastCullPlanes = new Plane[6];
 	}
 
-	// Gives each shadowed light a buffer and its view rows, or keeps the ones it
-	// has, and adds the views of those in the camera's fov at their rows.
 	// Rows never move while a light has shadows, so lights coming and going
 	// leave the others' recordings alone.
 	private void CollectShadowedLights(IReadOnlyList<Light> candidates)
@@ -270,9 +268,8 @@ public sealed partial class IndirectRenderer
 		shadowedLightViewMasks.Clear();
 	}
 
-	// Records the buffers of the lights in view. The others keep theirs
-	// attached: Unity skips their shadow maps, and their recordings still hold
-	// when they come back into view.
+	// Lights out of view keep their buffers attached: Unity skips their shadow
+	// maps, and their recordings still hold when they come back into view.
 	private void RecordLocalShadowCommandBuffers(bool hasShadowWork)
 	{
 		ApplyLocalShadowCasterChanges();
@@ -416,7 +413,6 @@ public sealed partial class IndirectRenderer
 		Profiler.EndSample();
 	}
 
-	// Adds new draws that werent recorded last time.
 	private bool TryUniteLocalShadowFace(LocalShadowView view, int viewIndex)
 	{
 		var culled = localShadowCulledDrawsScratch;
@@ -426,6 +422,8 @@ public sealed partial class IndirectRenderer
 
 		recorded.UnionSorted(culled, localShadowUnionDrawsScratch);
 		var limit = LocalShadowRecordingGrowthLimit * Mathf.Max(culled.Count, LocalShadowRecordingMinimumLimit);
+		// Past the limit, the recording resets to this frame's draws, so it stays
+		// within a small multiple of them.
 		if (localShadowUnionDrawsScratch.Count <= limit)
 		{
 			view.RecordedDraws = localShadowUnionDrawsScratch;

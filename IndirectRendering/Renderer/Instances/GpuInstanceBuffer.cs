@@ -85,8 +85,7 @@ internal sealed class GpuInstanceBuffer
 	}
 
 	/// <summary>
-	/// Grows the buffer to slotCount slots and sends the queued writes.
-	/// Returns whether the buffer was replaced.
+	/// Returns whether the buffer was replaced, which invalidates bindings to the old one.
 	/// </summary>
 	internal bool Flush(int slotCount)
 	{

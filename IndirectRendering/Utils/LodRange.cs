@@ -10,6 +10,7 @@ namespace IndirectRendering;
 /// </summary>
 public static class LodRange
 {
+	// Largest finite half float; clamping keeps FloatToHalf from packing infinity.
 	private const float MaximumHalf = 65504f;
 
 	/// <summary>

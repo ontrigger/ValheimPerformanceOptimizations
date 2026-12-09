@@ -3,7 +3,7 @@ using UnityEngine.Rendering;
 
 namespace IndirectRendering;
 
-// sorts cull results to get better in-batch performance
+// Depth-sorts cull results front to back for GPU performance: early-z and less overdraw.
 public sealed partial class IndirectRenderer
 {
 	private static readonly int DepthSortScratchId = Shader.PropertyToID("_DepthSortScratch");

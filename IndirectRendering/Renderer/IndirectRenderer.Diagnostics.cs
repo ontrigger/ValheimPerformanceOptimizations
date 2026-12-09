@@ -33,7 +33,6 @@ public sealed partial class IndirectRenderer
 			$"({light.type}, id {light.GetInstanceID()}, pos {light.transform.position:F2}): {reason}");
 	}
 
-	// The checks that made a light record every face.
 	private string DescribeFullLocalShadowRecord(
 		LocalShadowBuffer buffer,
 		int cullingMask,

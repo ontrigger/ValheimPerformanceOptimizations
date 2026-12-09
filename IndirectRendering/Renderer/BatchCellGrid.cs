@@ -137,9 +137,8 @@ internal sealed class BatchCellGrid : IDisposable
 	}
 
 	/// <summary>
-	/// Moves an instance added at oldPosition to newPosition, with its new
-	/// bounds and LOD range. Within one cell the entry and cell bounds only
-	/// grow, as with Add, so they cover the instance's path through the cell.
+	/// Within one cell the entry and cell bounds only grow, as with Add, so they
+	/// cover the instance's path through the cell.
 	/// Returns whether the instance changed cells or grew its entry's bounds,
 	/// which can add its batch to a view.
 	/// </summary>
@@ -191,9 +190,8 @@ internal sealed class BatchCellGrid : IDisposable
 	}
 
 	/// <summary>
-	/// Returns the cells and their batch entries packed for
-	/// MarkVisibleBatchesJob, repacking them if they changed. Must not run
-	/// while a job reads the previous arrays.
+	/// Repacks cells and entries for MarkVisibleBatchesJob only when they changed.
+	/// Must not run while a job reads the previous arrays.
 	/// </summary>
 	internal void Pack(out NativeArray<BatchCullCell> cellArray, out NativeArray<BatchCullEntry> entryArray)
 	{
