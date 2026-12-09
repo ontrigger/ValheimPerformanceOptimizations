@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using HarmonyLib;
 using UnityEngine;
 using UnityEngine.Profiling;
@@ -39,36 +40,37 @@ internal static class ZoneTTLSectorLookupPatch
 		if (objectsBySector == null) { return scene.HaveInstanceInSector(sector); }
 
 		Profiler.BeginSample("VPO HaveInstanceInSector");
-		for (var dy = -1; dy <= 1; dy += 1)
+
+		var found = HasInstanceFromSector(scene, objectsBySector, sector, sector);
+		for (var dy = -1; dy <= 1 && !found; dy += 1)
 		{
-			for (var dx = -1; dx <= 1; dx += 1)
+			for (var dx = -1; dx <= 1 && !found; dx += 1)
 			{
-				var index = ZoneSystem.SectorToIndex(sector.x + dx, sector.y + dy).Sector;
-				if (index == 0)
-				{
-					Profiler.EndSample();
-					return scene.HaveInstanceInSector(sector);
-				}
+				if (dx == 0 && dy == 0) { continue; }
 
-				var zdos = objectsBySector[index];
-				if (zdos == null) { continue; }
-
-				foreach (var zdo in zdos)
-				{
-					if (!scene.m_instances.TryGetValue(zdo, out var view)) { continue; }
-
-					if (view.m_distant || !view) { continue; }
-
-					if (ZoneSystem.GetZone(view.transform.position) == sector)
-					{
-						Profiler.EndSample();
-						return true;
-					}
-				}
+				var source = new Vector2s(sector.x + dx, sector.y + dy);
+				found = HasInstanceFromSector(scene, objectsBySector, source, sector);
 			}
 		}
 
 		Profiler.EndSample();
+		return found;
+	}
+
+	private static bool HasInstanceFromSector(ZNetScene scene, List<ZDO>[] objectsBySector, Vector2s source, Vector2s sector)
+	{
+		var zdos = objectsBySector[ZoneSystem.SectorToIndex(source).Sector];
+		if (zdos == null) { return false; }
+
+		foreach (var zdo in zdos)
+		{
+			if (!scene.m_instances.TryGetValue(zdo, out var view)) { continue; }
+
+			if (view.m_distant || !view) { continue; }
+
+			if (ZoneSystem.GetZone(view.transform.position) == sector) { return true; }
+		}
+
 		return false;
 	}
 }
