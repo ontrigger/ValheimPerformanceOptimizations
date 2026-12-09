@@ -18,12 +18,14 @@ public static class BuildVPOAssetBundles
 		"Assets/Shaders/Creature.shader",
 		"Assets/Shaders/VPOStandard.shader",
 		"Assets/Shaders/SkyDepth.shader",
-		"Assets/Shaders/MultiDrawShadowCaster.shader");
+		"Assets/Shaders/MultiDrawShadowCaster.shader",
+		"Assets/Shaders/CasterAlphaCopy.shader");
 
 	private static readonly Bundle IndirectRendererBundle = new(
 		"indirect_renderer",
 		Path.Combine("IndirectRendering", "AssetBundles"),
 		"Assets/IndirectRendering/Shaders/PieceFrustumCull.compute",
+		"Assets/IndirectRendering/Shaders/DepthSort.compute",
 		"Assets/IndirectRendering/Shaders/ShadowCascadeCapture.shader");
 
 	[MenuItem("VPO/Build Piece Shader Asset Bundle")]

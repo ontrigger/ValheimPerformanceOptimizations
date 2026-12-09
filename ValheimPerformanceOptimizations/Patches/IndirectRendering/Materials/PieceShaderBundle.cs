@@ -1,6 +1,5 @@
 using System.Linq;
 using UnityEngine;
-using VPO = ValheimPerformanceOptimizations.ValheimPerformanceOptimizations;
 
 namespace ValheimPerformanceOptimizations.Patches.IndirectRendering;
 
@@ -14,6 +13,7 @@ internal static class PieceShaderBundle
 	private const string StandardShaderName = "VPO/Standard";
 	private const string SkyDepthShaderName = "Hidden/VPO/SkyDepth";
 	private const string MultiDrawShadowCasterShaderName = "Hidden/VPO/MultiDrawShadowCaster";
+	private const string CasterAlphaCopyShaderName = "Hidden/VPO/CasterAlphaCopy";
 
 	private static AssetBundle _bundle;
 
@@ -24,6 +24,7 @@ internal static class PieceShaderBundle
 	internal static Shader StandardShader { get; private set; }
 	internal static Shader SkyDepthShader { get; private set; }
 	internal static Shader MultiDrawShadowCasterShader { get; private set; }
+	internal static Shader CasterAlphaCopyShader { get; private set; }
 
 	internal static void Load()
 	{
@@ -41,11 +42,12 @@ internal static class PieceShaderBundle
 		StandardShader = shaders.Single(shader => shader.name == StandardShaderName);
 		SkyDepthShader = shaders.Single(shader => shader.name == SkyDepthShaderName);
 		MultiDrawShadowCasterShader = shaders.Single(shader => shader.name == MultiDrawShadowCasterShaderName);
+		CasterAlphaCopyShader = shaders.Single(shader => shader.name == CasterAlphaCopyShaderName);
 #if DEBUG
 		VPO.Logger.LogInfo(
 			$"Loaded {ShaderName}, {StaticRockShaderName}, {VegetationShaderName}, {CreatureShaderName}, " +
-			$"{StandardShaderName}, {SkyDepthShaderName} and " +
-			$"{MultiDrawShadowCasterShaderName} from the " +
+			$"{StandardShaderName}, {SkyDepthShaderName}, {MultiDrawShadowCasterShaderName} and " +
+			$"{CasterAlphaCopyShaderName} from the " +
 			$"embedded {BundleName} asset bundle.");
 #endif
 	}

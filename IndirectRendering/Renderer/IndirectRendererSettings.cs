@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using UnityEngine;
 
 namespace IndirectRendering;
@@ -34,7 +35,6 @@ public sealed class IndirectRendererSettings
 	/// </summary>
 	public MultiDrawCasterResolver MultiDrawCasterResolver { get; set; }
 }
-
 /// <summary>
 /// Returns the material that draws a batch's shadow caster through native
 /// multi-draw, or false to draw the batch on its own. Batches whose caster
@@ -43,4 +43,26 @@ public sealed class IndirectRendererSettings
 /// also hands it the batch's parameters. The caller owns the caster materials.
 /// </summary>
 /// <param name="material">The batch's shadow caster material.</param>
-public delegate bool MultiDrawCasterResolver(Material material, out Material casterMaterial, out Vector4 batchParameters);
+public delegate bool MultiDrawCasterResolver(
+	Material material,
+	out Material casterMaterial,
+	out MultiDrawCasterParameters batchParameters);
+/// <summary>
+/// Multi-draw params for shadow casters
+/// TODO: maybe allow more control
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MultiDrawCasterParameters
+{
+	public Vector4 Vertex0;
+	public Vector4 Vertex1;
+	public Vector4 Vertex2;
+	// Scale (xy) and offset (zw) of the alpha texture's UVs
+	public Vector4 AlphaTextureST;
+	// The alpha texture's slice in the caster's texture array.
+	public uint AlphaSlice;
+	public float AlphaCutoff;
+	// Multiplies the sampled alpha, as the material color's alpha does.
+	public float AlphaScale;
+	public uint Flags;
+}

@@ -25,6 +25,16 @@ struct VPOMultiDrawCasterVertex
 	float3 normal;
 };
 
+// Parallel to _VPOCasterVertices.
+struct VPOMultiDrawCasterTexcoord
+{
+	float2 uv;
+	// The vertex color's alpha; 1 without vertex colors.
+	float vertexAlpha;
+	// UV2's y; 0 without UV2.
+	float uv1Y;
+};
+
 struct VPOMultiDrawInstanceData
 {
 	float4x4 objectToWorld;
@@ -32,21 +42,40 @@ struct VPOMultiDrawInstanceData
 	float4x4 worldToObject;
 };
 
+// Must match IndirectRendering's MultiDrawCasterParameters.
+struct VPOMultiDrawCasterParameters
+{
+	// Read by the caster's vertex function.
+	float4 vertex0;
+	float4 vertex1;
+	float4 vertex2;
+	// Scale (xy) and offset (zw) of the alpha texture's UVs.
+	float4 alphaTextureST;
+	uint alphaSlice;
+	float alphaCutoff;
+	float alphaScale;
+	// The caster's own switches.
+	uint flags;
+};
+
 struct VPOMultiDrawVertex
 {
 	float3 position;
 	float3 normal;
 	float4x4 objectToWorld;
-	float3x3 worldToObject;
+	float4x4 worldToObject;
+	// The instance's slot in the host's override buffer; 0 for none.
+	uint overrideIndex;
 	// The resolver's parameters for the instance's batch.
-	float4 batchParameters;
+	VPOMultiDrawCasterParameters batchParameters;
 };
 
 StructuredBuffer<VPOMultiDrawCasterVertex> _VPOCasterVertices;
+StructuredBuffer<VPOMultiDrawCasterTexcoord> _VPOCasterTexcoords;
 StructuredBuffer<VPOMultiDrawInstanceData> _VPOInstanceData;
 StructuredBuffer<uint> _VPOVisibleInstanceIndices;
 uint _VPOVisibleViewBase;
-StructuredBuffer<float4> _VPOCasterBatchParameters;
+StructuredBuffer<VPOMultiDrawCasterParameters> _VPOCasterBatchParameters;
 
 VPOMultiDrawVertex VPOLoadMultiDrawVertex(uint vertexID, uint visibleIndex)
 {
@@ -57,10 +86,17 @@ VPOMultiDrawVertex VPOLoadMultiDrawVertex(uint vertexID, uint visibleIndex)
 	vertex.normal = casterVertex.normal;
 	vertex.objectToWorld = instance.objectToWorld;
 	vertex.objectToWorld[3] = float4(0, 0, 0, 1);
-	vertex.worldToObject = (float3x3)instance.worldToObject;
+	vertex.worldToObject = instance.worldToObject;
+	vertex.worldToObject[3] = float4(0, 0, 0, 1);
+	vertex.overrideIndex = (uint)(instance.worldToObject[3].x + 0.5);
 	uint batchIndex = (uint)(instance.worldToObject[3].y + 0.5) - 1;
 	vertex.batchParameters = _VPOCasterBatchParameters[batchIndex];
 	return vertex;
+}
+
+VPOMultiDrawCasterTexcoord VPOLoadMultiDrawTexcoord(uint vertexID)
+{
+	return _VPOCasterTexcoords[vertexID];
 }
 
 #endif

@@ -23,7 +23,6 @@ public sealed partial class IndirectRenderer
 		None = 0,
 		ShadowCastersOnly = 1,
 		ScreenSize = 4,
-		LocalMultiDraw = 8,
 	}
 
 	[StructLayout(LayoutKind.Sequential)]
@@ -39,8 +38,7 @@ public sealed partial class IndirectRenderer
 		internal Vector4 Sphere;
 		internal uint ViewIndex;
 		internal ViewFlags Flags;
-		internal uint MultiDrawCullingMask;
-		internal uint MultiDrawRow;
+		internal uint CullingMask;
 	}
 
 	private struct QueuedView
@@ -157,12 +155,15 @@ public sealed partial class IndirectRenderer
 		var drawCount = CopyViewDraws(viewIndex, ref viewDrawsScratch);
 		var draws = viewDrawsScratch;
 		var drawStart = viewIndex * runtimeBatches.Count;
+		var submittedCount = 0;
 		for (var index = 0; index < drawCount; index += 1)
 		{
 			var batchIndex = draws[index].BatchIndex;
 			var runtimeBatch = runtimeBatches[batchIndex];
 			var renderParams = shadowsOnly ? runtimeBatch.ShadowRenderParams : runtimeBatch.CameraRenderParams;
-			renderParams.worldBounds = draws[index].Bounds;
+			renderParams.worldBounds = viewIndex == 0
+				? GetNearestPointSortBounds(draws[index].Bounds, camera)
+				: draws[index].Bounds;
 			renderParams.camera = camera;
 			renderParams.matProps = GetViewMaterialProperties(runtimeBatch, viewIndex);
 			Graphics.RenderMeshIndirect(
@@ -171,9 +172,10 @@ public sealed partial class IndirectRenderer
 				indirectArgumentsBuffer,
 				1,
 				drawStart + batchIndex);
+			submittedCount += 1;
 		}
 
-		return drawCount;
+		return submittedCount;
 	}
 
 	/// <summary>
@@ -327,7 +329,7 @@ public sealed partial class IndirectRenderer
 
 		if (!viewsOnly)
 		{
-			var cameraView = new ViewData { LodParameters = cameraLodParameters, ViewIndex = 0, Flags = ViewFlags.ScreenSize };
+			var cameraView = new ViewData { LodParameters = cameraLodParameters, ViewIndex = 0, Flags = ViewFlags.ScreenSize, CullingMask = uint.MaxValue };
 			SetPlanes(ref cameraView, cameraFrustumPlanes);
 			viewData[0] = cameraView;
 		}
@@ -340,14 +342,10 @@ public sealed partial class IndirectRenderer
 				LodParameters = new Vector4(view.LodOrigin.x, view.LodOrigin.y, view.LodOrigin.z, view.LodScale),
 				Sphere = view.Sphere, ViewIndex = (uint)viewRows[index],
 				Flags = view.ShadowCastersOnly ? ViewFlags.ShadowCastersOnly : ViewFlags.None,
+				CullingMask = !viewsOnly && index < shadowedLightViewMasks.Count
+					? (uint)shadowedLightViewMasks[index]
+					: uint.MaxValue,
 			};
-			if (localMultiDrawActive && index < shadowedLightViewMasks.Count)
-			{
-				data.Flags |= ViewFlags.LocalMultiDraw;
-				data.MultiDrawCullingMask = (uint)shadowedLightViewMasks[index];
-				data.MultiDrawRow = (uint)(viewRows[index] - FixedViewCount);
-			}
-
 			var start = index * ViewPlaneCount;
 			data.Plane0 = viewFrustumPlanes[start];
 			data.Plane1 = viewFrustumPlanes[start + 1];
@@ -373,7 +371,6 @@ public sealed partial class IndirectRenderer
 		computeShader.SetBuffer(kernel, CullVisibleInstanceIndicesId, visibleInstanceIndicesBuffer);
 		computeShader.SetBuffer(kernel, IndirectArgumentsId, indirectArgumentsBuffer);
 		computeShader.SetBuffer(kernel, ViewsId, viewDataBuffer);
-		BindLocalMultiDrawCull(computeShader, kernel);
 		ComputeDispatch.GetDimensions(
 			ComputeDispatch.GetThreadGroupCount(instanceCount, shaders.ViewCullGroupSize),
 			out var dispatchX, out var dispatchY);

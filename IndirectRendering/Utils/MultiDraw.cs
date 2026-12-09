@@ -179,6 +179,14 @@ internal static class MultiDraw
 			memory = Marshal.AllocHGlobal(capacity * ParamsSize);
 		}
 
+		/// <summary>
+		/// Writes a multi-draw of drawCount draws and returns its parameters, to
+		/// record with Record.
+		/// </summary>
+		/// <param name="index">The slot in this block.</param>
+		/// <param name="arguments">Indexed indirect draw arguments.</param>
+		/// <param name="firstDraw">The first draw's index in arguments.</param>
+		/// <param name="drawCount">How many draws of arguments to run.</param>
 		/// <param name="indexBuffer">32-bit triangle list indices.</param>
 		internal IntPtr Write(
 			int index,
@@ -216,6 +224,19 @@ internal static class MultiDraw
 			Marshal.WriteIntPtr(pointer, CountBufferOffset, GetNativePointer(countBuffer));
 			Marshal.WriteInt32(pointer, CountOffsetBytesOffset, countOffsetBytes);
 			return pointer;
+		}
+
+		/// <summary>
+		/// Changes the most draws of the multi-draw at index, written by Write or
+		/// WriteCounted, without re-recording it. The render thread may be
+		/// executing an earlier frame's recording when this writes, so
+		/// maxDrawCount must also cover the draws of that frame.
+		/// </summary>
+		internal void SetMaxDrawCount(int index, int maxDrawCount)
+		{
+			if (index >= capacity) { return; }
+
+			Marshal.WriteInt32(memory + index * ParamsSize, MaxDrawCountOffset, maxDrawCount);
 		}
 
 		/// <summary>

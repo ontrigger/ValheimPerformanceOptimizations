@@ -27,6 +27,7 @@ public sealed partial class IndirectRenderer
 		internal uint VisibleOffset;
 		internal Vector3 LocalBoundsExtents;
 		internal uint VisibleCapacityAndFlags;
+		internal uint LayerMask;
 	}
 
 	internal sealed class RuntimeBatch
@@ -51,12 +52,12 @@ public sealed partial class IndirectRenderer
 		internal bool ShadowEligible;
 		internal int ShadowCasterPass;
 		internal bool MultiDrawCaster;
+		internal int MultiDrawGroup;
 		internal GraphicsBuffer.IndirectDrawIndexedArgs DrawArguments;
 		// Indexed by view
 		internal readonly List<BoundProperties> ViewProperties = new();
 
-		internal Bounds WorldBounds =>
-			new((WorldBoundsMinimum + WorldBoundsMaximum) * 0.5f, WorldBoundsMaximum - WorldBoundsMinimum);
+		internal Bounds WorldBounds => new((WorldBoundsMinimum + WorldBoundsMaximum) * 0.5f, WorldBoundsMaximum - WorldBoundsMinimum);
 	}
 
 	// A batch's property block and the bindings version it was bound at.
@@ -162,6 +163,9 @@ public sealed partial class IndirectRenderer
 				GraphicsBuffer.Target.Structured,
 				checked(this.visibleStride * viewCapacity),
 				sizeof(uint));
+			depthSortScratchBuffer?.Release();
+			depthSortScratchBuffer = new GraphicsBuffer(
+				GraphicsBuffer.Target.Structured, this.visibleStride * FixedViewCount, sizeof(uint));
 			InvalidateMaterialBindings();
 		}
 
@@ -202,6 +206,7 @@ public sealed partial class IndirectRenderer
 				LocalBoundsExtents = runtimeBatch.MeshBounds.extents, VisibleCapacityAndFlags
 					= runtimeBatch.VisibleCapacity
 					| (runtimeBatch.ShadowEligible ? ShadowCasterBatchFlag : 0u),
+				LayerMask = 1u << runtimeBatch.ShadowRenderParams.layer,
 			};
 			batchVisibleOffsets[batchIndex] = runtimeBatch.VisibleOffset;
 			var drawArguments = runtimeBatch.DrawArguments;

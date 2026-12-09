@@ -1,0 +1,154 @@
+#pragma kernel DepthSortCameraView
+#pragma kernel DepthSortShadowCascades
+#pragma use_dxc vulkan
+
+#include "VPOCullShared.cginc"
+
+// The depth sorts order each batch's visible range in a view nearest-first,
+// after its cull, so a draw's instances reach the depth test front to back
+// like Unity's own instanced batches: the culls' group atomics leave them in
+// arbitrary order, and hidden layers of dense alpha-tested foliage then get
+// shaded. One group per batch and view sorts its range by depth bucket: it
+// counts the buckets in groupshared, prefixes them and scatters back through
+// _DepthSortScratch, which mirrors _VisibleInstanceIndices' layout. Order
+// within a bucket is arbitrary.
+#define DEPTH_SORT_BUCKET_COUNT 32
+// Instance indices stay below 2^27; the bucket rides in the top 5 bits.
+#define DEPTH_SORT_BUCKET_SHIFT 27u
+#define DEPTH_SORT_INDEX_MASK ((1u << DEPTH_SORT_BUCKET_SHIFT) - 1u)
+
+RWStructuredBuffer<uint> _DepthSortScratch;
+float3 _DepthSortCameraPosition;
+// x: log2 of the distance where bucket 0 ends, y: buckets per doubling of distance.
+float2 _DepthSortBucketScale;
+
+groupshared uint _DepthSortBucketCounts[DEPTH_SORT_BUCKET_COUNT];
+groupshared uint _DepthSortMinimum;
+groupshared uint _DepthSortMaximum;
+
+// The camera sorts by log distance from it; the shadow cascades by depth
+// along the light direction, where smaller is nearer the light.
+float GetSortDepth(uint instanceIndex, bool lightDepth, float3 lightDirection)
+{
+	float3 position = _InputInstances[instanceIndex].objectToWorld._m03_m13_m23;
+	return lightDepth
+		? dot(position, lightDirection)
+		: log2(max(length(position - _DepthSortCameraPosition), 1e-3));
+}
+
+// Maps a float to a uint with the same order, for the groupshared atomics.
+uint OrderedFloatBits(float value)
+{
+	uint bits = asuint(value);
+	return (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u;
+}
+
+float FromOrderedFloatBits(uint bits)
+{
+	return asfloat((bits & 0x80000000u) != 0 ? bits & 0x7FFFFFFFu : ~bits);
+}
+
+// Every thread of the group calls this with the same range. A light-depth
+// sort spreads the buckets linearly over the range's own depths.
+void DepthSortRange(uint thread, uint offset, uint count, bool lightDepth, float3 lightDirection, float2 scale)
+{
+	if (thread < DEPTH_SORT_BUCKET_COUNT)
+	{
+		_DepthSortBucketCounts[thread] = 0;
+	}
+
+	if (thread == 0)
+	{
+		_DepthSortMinimum = 0xFFFFFFFFu;
+		_DepthSortMaximum = 0;
+	}
+
+	GroupMemoryBarrierWithGroupSync();
+	uint i;
+	if (lightDepth)
+	{
+		for (i = thread; i < count; i += THREAD_GROUP_SIZE)
+		{
+			uint bits = OrderedFloatBits(GetSortDepth(_VisibleInstanceIndices[offset + i], true, lightDirection));
+			InterlockedMin(_DepthSortMinimum, bits);
+			InterlockedMax(_DepthSortMaximum, bits);
+		}
+
+		GroupMemoryBarrierWithGroupSync();
+		float minimum = FromOrderedFloatBits(_DepthSortMinimum);
+		float range = FromOrderedFloatBits(_DepthSortMaximum) - minimum;
+		scale = float2(minimum, range > 0.0 ? DEPTH_SORT_BUCKET_COUNT / range : 0.0);
+	}
+
+	for (i = thread; i < count; i += THREAD_GROUP_SIZE)
+	{
+		uint instanceIndex = _VisibleInstanceIndices[offset + i];
+		float depth = GetSortDepth(instanceIndex, lightDepth, lightDirection);
+		uint bucket = (uint)clamp((depth - scale.x) * scale.y, 0.0, DEPTH_SORT_BUCKET_COUNT - 1.0);
+		InterlockedAdd(_DepthSortBucketCounts[bucket], 1);
+		_DepthSortScratch[offset + i] = instanceIndex | (bucket << DEPTH_SORT_BUCKET_SHIFT);
+	}
+
+	AllMemoryBarrierWithGroupSync();
+	if (thread == 0)
+	{
+		uint running = 0;
+		for (uint b = 0; b < DEPTH_SORT_BUCKET_COUNT; b += 1)
+		{
+			uint bucketCount = _DepthSortBucketCounts[b];
+			_DepthSortBucketCounts[b] = running;
+			running += bucketCount;
+		}
+	}
+
+	GroupMemoryBarrierWithGroupSync();
+	for (i = thread; i < count; i += THREAD_GROUP_SIZE)
+	{
+		uint packed = _DepthSortScratch[offset + i];
+		uint destination;
+		InterlockedAdd(_DepthSortBucketCounts[packed >> DEPTH_SORT_BUCKET_SHIFT], 1, destination);
+		_VisibleInstanceIndices[offset + destination] = packed & DEPTH_SORT_INDEX_MASK;
+	}
+}
+
+// One group per batch, for the camera's view 0, after ViewCull.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void DepthSortCameraView(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+	uint batchIndex = groupId.x + groupId.y * MAX_DISPATCH_GROUPS_X;
+	if (batchIndex >= _BatchCount)
+	{
+		return;
+	}
+
+	BatchData batch = _BatchData[batchIndex];
+	uint capacity = batch.visibleCapacityAndFlags & ~SHADOW_CASTER_BATCH_FLAG;
+	// FXC can't prove a count read from a UAV uniform, so the group never
+	// returns on it: a range under 2 sorts as empty, passing the barriers.
+	uint count = min(_IndirectArguments[batchIndex * 5 + 1], capacity);
+	count = count < 2 ? 0 : count;
+	DepthSortRange(groupThreadId.x, batch.visibleOffset, count, false, 0.0, _DepthSortBucketScale);
+}
+
+// One group per batch and cascade, for views 1-4, after ShadowFrustumCull.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void DepthSortShadowCascades(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+	uint groupIndex = groupId.x + groupId.y * MAX_DISPATCH_GROUPS_X;
+	uint cascadeIndex = groupIndex / _BatchCount;
+	uint batchIndex = groupIndex - cascadeIndex * _BatchCount;
+	if (cascadeIndex >= _ShadowCascadeCount)
+	{
+		return;
+	}
+
+	BatchData batch = _BatchData[batchIndex];
+	uint capacity = batch.visibleCapacityAndFlags & ~SHADOW_CASTER_BATCH_FLAG;
+	uint viewIndex = 1 + cascadeIndex;
+	// Under 2 sorts as empty; see DepthSortCameraView.
+	uint count = min(_IndirectArguments[(viewIndex * _BatchCount + batchIndex) * 5 + 1], capacity);
+	count = count < 2 ? 0 : count;
+	float3 lightDirection = _ShadowReceiverParameters[0].lightBasisZ.xyz;
+	DepthSortRange(
+		groupThreadId.x, viewIndex * _VisibleStride + batch.visibleOffset, count, true, lightDirection, 0.0);
+}

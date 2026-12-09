@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Profiling;
-using IndirectRendering.Collections;
 using IndirectRendering.Extensions;
 
 namespace IndirectRendering;
@@ -121,6 +120,7 @@ public sealed partial class IndirectRenderer : IDisposable
 		GeometryUtility.CalculateFrustumPlanes(camera, cameraFrustumPlanes);
 		UpdateCameraLodParameters(camera);
 
+		directionalCullingMask = directionalLight.cullingMask;
 		BuildShadowCullingPlanes(camera, directionalLight);
 		CollectViews(shadowedLights);
 		Profiler.EndSample();
@@ -138,7 +138,7 @@ public sealed partial class IndirectRenderer : IDisposable
 		var hasShadowWork = instanceCount != 0 && shadowCascadeCount != 0;
 		// The batch cull leaves the multi-draw casters out of the shadow draws.
 		SetMultiDrawActive(hasShadowWork && TryPrepareMultiDrawCasters());
-		UpdateLocalMultiDrawLayout();
+		EnsureMultiDrawBuffers();
 		if (instanceCount != 0)
 		{
 			Profiler.BeginSample("BatchCullSchedule");
@@ -151,14 +151,14 @@ public sealed partial class IndirectRenderer : IDisposable
 			EnsureShadowFixedBuffers();
 		}
 
-		ValidateVisibleRangesPeriodically();
 		UpdateShadowReceiverResources(camera, directionalLight, hasShadowWork);
 
 		if (instanceCount != 0)
 		{
 			Profiler.BeginSample("ViewCulling");
 			DispatchViewCull(viewProjectionMatrix, instanceCount);
-			DispatchLocalMultiDrawPrepare();
+			DispatchDepthSortCameraView(camera);
+			PrepareLocalMultiDraws();
 			Profiler.EndSample();
 
 			Profiler.BeginSample("BatchCullWait");
@@ -166,6 +166,7 @@ public sealed partial class IndirectRenderer : IDisposable
 			Profiler.EndSample();
 
 			SubmitCameraDraws(camera);
+			ValidateVisibleRangesPeriodically();
 		}
 
 		if (hasShadowWork)
@@ -179,7 +180,12 @@ public sealed partial class IndirectRenderer : IDisposable
 		if (hasShadowWork)
 		{
 			Profiler.BeginSample("ShadowPreparationRecording");
-			RecordShadowPreparationCommandBuffers(directionalLight.cullingMask);
+			RecordShadowPreparationCommandBuffers();
+			if (multiDrawActive)
+			{
+				UpdateCascadeMultiDrawCounts();
+			}
+
 			Profiler.EndSample();
 			SubmitDirectionalShadowPlaceholder(camera);
 		}
@@ -253,6 +259,7 @@ public sealed partial class IndirectRenderer : IDisposable
 	{
 		ReleaseBatchBuffers();
 		GraphicsBufferX.Release(ref visibleInstanceIndicesBuffer);
+		GraphicsBufferX.Release(ref depthSortScratchBuffer);
 		GraphicsBufferX.Release(ref shadowCullParametersBuffer);
 		GraphicsBufferX.Release(ref shadowCullingPlanesBuffer);
 		GraphicsBufferX.Release(ref viewDataBuffer);
@@ -262,7 +269,6 @@ public sealed partial class IndirectRenderer : IDisposable
 		GraphicsBufferX.Release(ref shadowCascadeSpheresBuffer);
 		GraphicsBufferX.Release(ref emptyShadowArgumentsBuffer);
 		ReleaseMultiDrawShadows();
-		DisposeLocalMultiDraw();
 		if (shadowCascadeCaptureMaterial)
 		{
 			UnityEngine.Object.Destroy(shadowCascadeCaptureMaterial);

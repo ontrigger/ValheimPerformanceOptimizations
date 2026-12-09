@@ -8,21 +8,17 @@
 #pragma kernel ScatterInstances
 #pragma kernel CopyInstances
 #pragma kernel PrepareMultiDrawArguments
-#pragma kernel PrepareLocalMultiDraws
+// HLSLcc miscompiles ScatterShadowReceivers for Vulkan; DXC compiles it as written.
+#pragma use_dxc vulkan
 
-#define THREAD_GROUP_SIZE 64
-#define MAX_DISPATCH_GROUPS_X 65535
+#include "VPOCullShared.cginc"
+
 #define MAX_DIRECTIONAL_CASCADES 4
-// Set on BatchData.visibleCapacityAndFlags for batches that cast shadows.
-#define SHADOW_CASTER_BATCH_FLAG 0x80000000u
 // Set on ViewData.flags for views that only draw shadow casters.
 #define VIEW_SHADOW_CASTERS_ONLY_FLAG 1u
 // Set on the camera's view, which also skips instances below
 // _MinimumScreenPercentage of the screen.
 #define VIEW_SCREEN_SIZE_FLAG 4u
-// Set on local shadow light views, whose multi-draw batches ViewCull appends
-// to the light's lists as they become visible; see PrepareLocalMultiDraws.
-#define VIEW_LOCAL_MULTI_DRAW_FLAG 8u
 #define SHADOW_RECEIVER_MAP_RESOLUTION 128
 #define SHADOW_RECEIVER_MAP_LEVEL_COUNT 8
 #define SHADOW_RECEIVER_MAP_CASCADE_STRIDE 21845
@@ -35,30 +31,6 @@
 #define SHADOW_RECEIVER_SCATTER_MAX_CELL_SPAN 4
 #define SHADOW_RECEIVER_SCATTER_MAX_LEVEL 3
 
-struct VPOIndirectInstanceData
-{
-	float4x4 objectToWorld;
-	float4x4 worldToObject;
-};
-
-StructuredBuffer<VPOIndirectInstanceData> _InputInstances;
-
-struct BatchData
-{
-	float3 localBoundsCenter;
-	uint visibleOffset;
-	float3 localBoundsExtents;
-	uint visibleCapacityAndFlags;
-};
-
-// Shared by every view: view 0 is the camera, views 1-4 the shadow cascades.
-// Draw v * _BatchCount + b is batch b in view v; its visible range starts at
-// v * visible stride + _BatchData[b].visibleOffset.
-StructuredBuffer<BatchData> _BatchData;
-RWStructuredBuffer<uint> _VisibleInstanceIndices;
-RWStructuredBuffer<uint> _IndirectArguments;
-uint _BatchCount;
-
 struct ShadowCullParameters
 {
 	uint instanceCount;
@@ -69,12 +41,11 @@ struct ShadowCullParameters
 	// camera's, since a LODGroup selects its shadow casters with the camera's
 	// selection.
 	float4 lodParameters;
+	// The directional light's; see ViewData.cullingMask.
+	uint cullingMask;
 };
 
 StructuredBuffer<ShadowCullParameters> _ShadowCullParameters;
-// Recorded into the shadow command buffers, which a cascade count change
-// re-records. A uniform loop bound keeps the shadow cull's barriers legal.
-uint _ShadowCascadeCount;
 // The camera's shadow-distance slice extruded toward the light.
 StructuredBuffer<float4> _ShadowCullingPlanes;
 
@@ -84,23 +55,6 @@ struct ShadowDepthTile
 	uint maximumDepth;
 };
 
-// Each cascade's receiver map is a SHADOW_RECEIVER_MAP_RESOLUTION grid with its
-// mip chain, at cascadeIndex * SHADOW_RECEIVER_MAP_CASCADE_STRIDE, covering the
-// light-space disc of the cascade's split sphere.
-struct ShadowReceiverParameters
-{
-	float4x4 inverseViewProjection;
-	// w: +1 when raw depth decreases with distance (reversed Z), -1 otherwise.
-	float4 lightBasisX;
-	float4 lightBasisY;
-	float4 lightBasisZ;
-	// xy depth texture size, z tile size, w raw depth at the shadow distance.
-	float4 depthSizeAndTileSize;
-	// xy tile counts, z receiver depth bias, w unused.
-	float4 tileCountAndSettings;
-};
-
-StructuredBuffer<ShadowReceiverParameters> _ShadowReceiverParameters;
 // Unity's split spheres captured on the GPU this frame: [0..3] = world center and
 // squared radius, [4].x = 1 once the capture draw has run.
 StructuredBuffer<float4> _ShadowCascadeSpheres;
@@ -129,15 +83,12 @@ struct ViewData
 	float4 sphere;
 	uint viewIndex;
 	uint flags;
-	// With VIEW_LOCAL_MULTI_DRAW_FLAG: the light's culling mask, and the
-	// view's row in the local multi-draw lists.
-	uint multiDrawCullingMask;
-	uint multiDrawRow;
+	// Batches on layers outside it are not drawn in the view.
+	uint cullingMask;
 };
 
 StructuredBuffer<ViewData> _Views;
 uint _ViewCount;
-uint _VisibleStride;
 
 float4x4 _ViewProjectionMatrix;
 float _MinimumScreenPercentage;
@@ -928,6 +879,7 @@ void ShadowFrustumCull(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_Grou
 		worldCenter = mul((float3x4)objectToWorld, float4(batch.localBoundsCenter, 1.0));
 		worldExtents = mul(abs((float3x3)objectToWorld), batch.localBoundsExtents);
 		inShadowVolume = (batch.visibleCapacityAndFlags & SHADOW_CASTER_BATCH_FLAG) != 0 &&
+			(batch.layerMask & parameters.cullingMask) != 0 &&
 			IsInLodRange(objectToWorld[3], parameters.lodParameters) &&
 			IsInShadowVolume(worldCenter, worldExtents, parameters.planeCount);
 	}
@@ -984,98 +936,92 @@ void ShadowFrustumCull(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_Grou
 	}
 }
 
-// A batch drawn by the shadowed lights' native multi-draws, from the shared
+// A batch drawn by the shadow passes' native multi-draws, from the shared
 // caster index buffer. Its indices already address the shared vertex buffer.
 struct MultiDrawBatch
 {
 	uint batchIndex;
 	uint indexCount;
 	uint startIndex;
-	uint layerMask;
+	uint group;
 };
 
+// Each group's batches are contiguous.
 StructuredBuffer<MultiDrawBatch> _MultiDrawBatches;
-// Draw e is _MultiDrawBatches[e].
+// Per view, _MultiDrawBatchCount draws, one per slot of _MultiDrawBatches:
+// draw v * _MultiDrawBatchCount + s. A group's draws start at its first slot.
 RWStructuredBuffer<uint> _MultiDrawArguments;
+// Per view and group, at v * _MultiDrawGroupCount + g: how many draws the
+// group's multi-draw makes.
+RWStructuredBuffer<uint> _MultiDrawCounts;
 uint _MultiDrawBatchCount;
-uint _MultiDrawViewIndex;
-uint _MultiDrawCullingMask;
-
-// Copies the culled instance counts of the multi-draw batches in one view into
-// a shadow pass's multi-draw arguments, for the layers in _MultiDrawCullingMask.
-// The draw's startInstance is the batch's visible offset; the view base comes
-// from the pass's material properties.
-[numthreads(THREAD_GROUP_SIZE, 1, 1)]
-void PrepareMultiDrawArguments(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
-{
-	uint drawIndex = GetInstanceIndex(groupId, groupThreadId);
-	if (drawIndex >= _MultiDrawBatchCount)
-	{
-		return;
-	}
-
-	MultiDrawBatch batch = _MultiDrawBatches[drawIndex];
-	uint sourceDrawIndex = _MultiDrawViewIndex * _BatchCount + batch.batchIndex;
-	uint instanceCount = (batch.layerMask & _MultiDrawCullingMask) != 0
-		? _IndirectArguments[sourceDrawIndex * 5 + 1]
-		: 0;
-	uint argumentIndex = drawIndex * 5;
-	_MultiDrawArguments[argumentIndex] = batch.indexCount;
-	_MultiDrawArguments[argumentIndex + 1] = instanceCount;
-	_MultiDrawArguments[argumentIndex + 2] = batch.startIndex;
-	_MultiDrawArguments[argumentIndex + 3] = 0;
-	_MultiDrawArguments[argumentIndex + 4] = _BatchData[batch.batchIndex].visibleOffset;
-}
-
-// The local shadow lights' multi-draws. Each light view has a row; each row
-// holds, per caster group g, _LocalMultiDrawGroups[g].y entries from
-// _LocalMultiDrawGroups[g].x on, _LocalMultiDrawRowStride entries in all.
-// ViewCull appends a row's visible multi-draw batches as their slots, each in
-// the first word of its entry's arguments, and PrepareLocalMultiDraws turns
-// them into the row's arguments and draw counts, which the lights' fixed
-// recordings draw.
-// Per batch: its slot in _MultiDrawBatches, group in the top 8 bits, or ~0u.
-StructuredBuffer<uint> _MultiDrawSlotByBatch;
-uint _MultiDrawMappedBatchCount;
-StructuredBuffer<uint2> _LocalMultiDrawGroups;
-uint _LocalMultiDrawGroupCount;
-uint _LocalMultiDrawRowStride;
-// Two sets of append counters, one per row and group, used in turns, so
-// each PrepareLocalMultiDraws clears the set the next cull appends with.
-RWStructuredBuffer<uint> _LocalMultiDrawAppendCounts;
-uint _LocalMultiDrawCountBase;
-uint _LocalMultiDrawNextCountBase;
-RWStructuredBuffer<uint> _LocalMultiDrawArguments;
+uint _MultiDrawGroupCount;
+// The view of thread group 0.
+uint _MultiDrawFirstView;
 
 #define MULTI_DRAW_SLOT_NONE 0xFFFFFFFFu
-#define MULTI_DRAW_SLOT_MASK 0x00FFFFFFu
-#define MULTI_DRAW_GROUP_SHIFT 24
+#define MULTI_DRAW_MAX_GROUPS 256
+#define MULTI_DRAW_PREPARE_GROUP_SIZE 256
 
-// Called by the one thread that holds the first index of batchIndex's range
-// in the view. No early returns: it runs inside ViewCull's barrier loop.
-void AppendLocalMultiDraw(ViewData view, uint batchIndex)
+groupshared uint multiDrawGroupFirstSlots[MULTI_DRAW_MAX_GROUPS];
+groupshared uint multiDrawGroupDrawCounts[MULTI_DRAW_MAX_GROUPS];
+
+// One thread group per view, from _MultiDrawFirstView on, after the view's
+// cull. Each group's batches with instances in the view are packed at the start of the group's draws, and
+// _MultiDrawCounts gets how many, so the multi-draws skip the empty ones. The
+// rest of the group's draws get no instances, for D3D11, which draws up to
+// the multi-draw's most draws. A draw's startInstance is its batch's visible
+// offset; the view base comes from the multi-draw's material properties.
+[numthreads(MULTI_DRAW_PREPARE_GROUP_SIZE, 1, 1)]
+void PrepareMultiDrawArguments(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 {
-	uint packedSlot = batchIndex < _MultiDrawMappedBatchCount
-		? _MultiDrawSlotByBatch[batchIndex]
-		: MULTI_DRAW_SLOT_NONE;
-	if (packedSlot != MULTI_DRAW_SLOT_NONE)
+	uint thread = groupThreadId.x;
+	uint view = _MultiDrawFirstView + groupId.x;
+	uint drawBase = view * _MultiDrawBatchCount;
+	uint group;
+	uint slot;
+	// One thread per group: MULTI_DRAW_PREPARE_GROUP_SIZE is MULTI_DRAW_MAX_GROUPS.
+	multiDrawGroupFirstSlots[thread] = MULTI_DRAW_SLOT_NONE;
+	multiDrawGroupDrawCounts[thread] = 0;
+	GroupMemoryBarrierWithGroupSync();
+	for (slot = thread; slot < _MultiDrawBatchCount; slot += MULTI_DRAW_PREPARE_GROUP_SIZE)
 	{
-		uint slot = packedSlot & MULTI_DRAW_SLOT_MASK;
-		uint group = packedSlot >> MULTI_DRAW_GROUP_SHIFT;
-		if ((_MultiDrawBatches[slot].layerMask & view.multiDrawCullingMask) != 0)
+		InterlockedMin(multiDrawGroupFirstSlots[_MultiDrawBatches[slot].group], slot);
+	}
+
+	GroupMemoryBarrierWithGroupSync();
+	for (slot = thread; slot < _MultiDrawBatchCount; slot += MULTI_DRAW_PREPARE_GROUP_SIZE)
+	{
+		MultiDrawBatch batch = _MultiDrawBatches[slot];
+		uint sourceDrawIndex = view * _BatchCount + batch.batchIndex;
+		uint instanceCount = _IndirectArguments[sourceDrawIndex * 5 + 1];
+		if (instanceCount != 0)
 		{
-			uint2 groupLayout = _LocalMultiDrawGroups[group];
-			uint counter = view.multiDrawRow * _LocalMultiDrawGroupCount + group;
 			uint listIndex;
-			InterlockedAdd(_LocalMultiDrawAppendCounts[_LocalMultiDrawCountBase + counter], 1, listIndex);
-			// Past the capacity the count still grows, which tells the CPU how
-			// much the group needs.
-			if (listIndex < groupLayout.y)
-			{
-				uint entryIndex = view.multiDrawRow * _LocalMultiDrawRowStride + groupLayout.x + listIndex;
-				_LocalMultiDrawArguments[entryIndex * 5] = slot;
-			}
+			InterlockedAdd(multiDrawGroupDrawCounts[batch.group], 1, listIndex);
+			uint argumentIndex = (drawBase + multiDrawGroupFirstSlots[batch.group] + listIndex) * 5;
+			_MultiDrawArguments[argumentIndex] = batch.indexCount;
+			_MultiDrawArguments[argumentIndex + 1] = instanceCount;
+			_MultiDrawArguments[argumentIndex + 2] = batch.startIndex;
+			_MultiDrawArguments[argumentIndex + 3] = 0;
+			_MultiDrawArguments[argumentIndex + 4] = _BatchData[batch.batchIndex].visibleOffset;
 		}
+	}
+
+	GroupMemoryBarrierWithGroupSync();
+	// Draws past their group's count were not written above.
+	for (slot = thread; slot < _MultiDrawBatchCount; slot += MULTI_DRAW_PREPARE_GROUP_SIZE)
+	{
+		group = _MultiDrawBatches[slot].group;
+		if (slot - multiDrawGroupFirstSlots[group] >= multiDrawGroupDrawCounts[group])
+		{
+			_MultiDrawArguments[(drawBase + slot) * 5 + 1] = 0;
+		}
+	}
+
+	for (group = thread; group < _MultiDrawGroupCount; group += MULTI_DRAW_PREPARE_GROUP_SIZE)
+	{
+		_MultiDrawCounts[view * _MultiDrawGroupCount + group] = multiDrawGroupDrawCounts[group];
 	}
 }
 
@@ -1099,6 +1045,7 @@ void ViewCull(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID
 	uint entry = BeginVisibleGroup(groupThreadId.x, active, batchIndex, isOwner);
 
 	bool castsShadows = false;
+	uint layerMask = 0;
 	uint visibleCapacity = 0;
 	uint visibleOffset = 0;
 	float4 lodRange = 0.0;
@@ -1109,6 +1056,7 @@ void ViewCull(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID
 		BatchData batch = _BatchData[batchIndex];
 		float4x4 objectToWorld = _InputInstances[instanceIndex].objectToWorld;
 		castsShadows = (batch.visibleCapacityAndFlags & SHADOW_CASTER_BATCH_FLAG) != 0;
+		layerMask = batch.layerMask;
 		visibleCapacity = batch.visibleCapacityAndFlags & ~SHADOW_CASTER_BATCH_FLAG;
 		visibleOffset = batch.visibleOffset;
 		lodRange = objectToWorld[3];
@@ -1122,7 +1070,8 @@ void ViewCull(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID
 	for (uint viewSlot = 0; viewSlot < _ViewCount; viewSlot += 1)
 	{
 		ViewData view = _Views[viewSlot];
-		bool visible = active && ((view.flags & VIEW_SHADOW_CASTERS_ONLY_FLAG) == 0 || castsShadows);
+		bool visible = active && (layerMask & view.cullingMask) != 0 &&
+			((view.flags & VIEW_SHADOW_CASTERS_ONLY_FLAG) == 0 || castsShadows);
 		if (visible && view.sphere.w > 0.0)
 		{
 			float3 closest = max(0.0, abs(worldCenter - view.sphere.xyz) - worldExtents);
@@ -1150,77 +1099,6 @@ void ViewCull(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID
 			_VisibleInstanceIndices[view.viewIndex * _VisibleStride + visibleOffset + localVisibleIndex] =
 				instanceIndex;
 		}
-
-		// Each visible instance gets its own index in the draw's range, so the
-		// one at index 0 is the first of the batch in the view.
-		if (visible && localVisibleIndex == 0 && (view.flags & VIEW_LOCAL_MULTI_DRAW_FLAG) != 0)
-		{
-			AppendLocalMultiDraw(view, batchIndex);
-		}
-	}
-}
-
-// Per row and group: how many of its entries the multi-draw draws, read as
-// the plugin's GPU draw count.
-RWStructuredBuffer<uint> _LocalMultiDrawDrawCounts;
-// Per group: the most entries any row appended, read back to size the groups.
-RWStructuredBuffer<uint> _LocalMultiDrawPeaks;
-uint _LocalMultiDrawRowCount;
-// The view index of row 0.
-uint _LocalMultiDrawFirstView;
-
-// One thread per entry of every row, after ViewCull: entries below the row's
-// draw count get their batch's arguments with its final instance count; the
-// others get no instances, for D3D11, which draws every entry. The first
-// entry of each row and group also writes its draw count, records the peak,
-// and clears the counter the next cull appends with.
-[numthreads(THREAD_GROUP_SIZE, 1, 1)]
-void PrepareLocalMultiDraws(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
-{
-	uint entryIndex = GetInstanceIndex(groupId, groupThreadId);
-	if (entryIndex >= _LocalMultiDrawRowCount * _LocalMultiDrawRowStride)
-	{
-		return;
-	}
-
-	uint row = entryIndex / _LocalMultiDrawRowStride;
-	uint rowEntry = entryIndex - row * _LocalMultiDrawRowStride;
-	// A handful of groups; rowEntry is below the stride, so this ends.
-	uint group = 0;
-	uint2 groupLayout = _LocalMultiDrawGroups[0];
-	[loop]
-	while (rowEntry >= groupLayout.x + groupLayout.y)
-	{
-		group += 1;
-		groupLayout = _LocalMultiDrawGroups[group];
-	}
-
-	uint listIndex = rowEntry - groupLayout.x;
-	uint counter = row * _LocalMultiDrawGroupCount + group;
-	uint appended = _LocalMultiDrawAppendCounts[_LocalMultiDrawCountBase + counter];
-	uint drawCount = min(appended, groupLayout.y);
-	if (listIndex == 0)
-	{
-		_LocalMultiDrawDrawCounts[counter] = drawCount;
-		_LocalMultiDrawAppendCounts[_LocalMultiDrawNextCountBase + counter] = 0;
-		InterlockedMax(_LocalMultiDrawPeaks[group], appended);
-	}
-
-	uint argumentIndex = entryIndex * 5;
-	if (listIndex < drawCount)
-	{
-		// The slot ViewCull appended, overwritten below by this same thread.
-		MultiDrawBatch batch = _MultiDrawBatches[_LocalMultiDrawArguments[argumentIndex]];
-		uint sourceDrawIndex = (_LocalMultiDrawFirstView + row) * _BatchCount + batch.batchIndex;
-		_LocalMultiDrawArguments[argumentIndex] = batch.indexCount;
-		_LocalMultiDrawArguments[argumentIndex + 1] = _IndirectArguments[sourceDrawIndex * 5 + 1];
-		_LocalMultiDrawArguments[argumentIndex + 2] = batch.startIndex;
-		_LocalMultiDrawArguments[argumentIndex + 3] = 0;
-		_LocalMultiDrawArguments[argumentIndex + 4] = _BatchData[batch.batchIndex].visibleOffset;
-	}
-	else
-	{
-		_LocalMultiDrawArguments[argumentIndex + 1] = 0;
 	}
 }
 

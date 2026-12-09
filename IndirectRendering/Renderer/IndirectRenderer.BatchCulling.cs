@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Unity.Collections;
 using Unity.Jobs;
 using Unity.Mathematics;
@@ -20,11 +21,21 @@ public sealed partial class IndirectRenderer
 	private NativeArray<float4> batchCullPlanes;
 	private NativeArray<BatchCullFlags> batchCullFlags;
 	private BatchCullFlags[] batchCullFlagsSource = [];
+	// Per batch: its multi-draw group, which the views that leave it out of
+	// their draws draw it in; -1 for none.
+	private NativeArray<int> batchCullGroups;
+	private int[] batchCullGroupsSource = [];
+	private NativeArray<int> batchCullLayerBits;
+	private int[] batchCullLayerBitsSource = [];
+	private int batchCullGroupCount;
 	// The lowest batch whose flags changed or that was added since the last
 	// upload; see MarkBatchCullFlagsDirty.
 	private int batchCullFlagsDirtyStart;
 	private NativeArray<BatchDraw> batchDraws;
 	private NativeArray<int> batchDrawCounts;
+	private NativeArray<int> batchKeys;
+	private NativeArray<int> batchKeyCounts;
+	private NativeArray<int> batchGroupCounts;
 	private NativeArray<BatchDraw> rowBounds;
 	private JobHandle batchCullHandle;
 	private bool batchCullScheduled;
@@ -32,6 +43,7 @@ public sealed partial class IndirectRenderer
 	// batches added after the cull have no draws this frame.
 	private int culledBatchCount;
 	private int culledRowCount;
+	private int culledGroupCount;
 	private BatchDraw[] viewDrawsScratch = [];
 
 	/// <summary>
@@ -39,7 +51,9 @@ public sealed partial class IndirectRenderer
 	/// the collected views, or with viewsOnly, the collected views alone. Call
 	/// after the views are collected. While multiDrawActive, the directional shadows
 	/// and the shadowed lights' views leave their multi-draw casters out of
-	/// their draws; see TryPrepareMultiDrawCasters.
+	/// their draws; see TryPrepareMultiDrawCasters. The directional shadows'
+	/// and the shadowed lights' draw keys are on the layers of their lights'
+	/// culling masks.
 	/// </summary>
 	private void ScheduleBatchCull(bool viewsOnly = false)
 	{
@@ -58,8 +72,11 @@ public sealed partial class IndirectRenderer
 		batchCullPlanes.EnsureCapacity(cameraFrustumPlanes.Length + DirectionalShadowVolume.MaxPlanes + views.Count * 6);
 		batchDraws.EnsureCapacity(rowCount * batchCount);
 		batchDrawCounts.EnsureCapacity(rowCount);
+		batchKeys.EnsureCapacity(rowCount * batchCount);
+		batchKeyCounts.EnsureCapacity(rowCount);
 		rowBounds.EnsureCapacity(rowCount);
 		UploadBatchCullFlags(batchCount);
+		batchGroupCounts.EnsureCapacity(rowCount * batchCullGroupCount);
 		for (var row = 0; row < rowCount; row += 1)
 		{
 			batchDrawCounts[row] = 0;
@@ -73,10 +90,10 @@ public sealed partial class IndirectRenderer
 		if (!viewsOnly)
 		{
 			batchCullViews[0] = CreateCullView(
-				cameraFrustumPlanes, cameraFrustumPlanes.Length, lodOrigin, lodScale, 0, 0, 0, ref planeCount);
+				cameraFrustumPlanes, cameraFrustumPlanes.Length, lodOrigin, lodScale, 0, 0, 0, -1, ref planeCount);
 			batchCullViews[1] = CreateCullView(
 				shadowVolume.Planes, shadowVolume.PlaneCount, lodOrigin, lodScale, DirectionalShadowCullRow,
-				BatchCullFlags.ShadowCaster, excludedFlags, ref planeCount);
+				BatchCullFlags.ShadowCaster, excludedFlags, directionalCullingMask, ref planeCount);
 		}
 
 		for (var index = 0; index < views.Count; index += 1)
@@ -103,6 +120,7 @@ public sealed partial class IndirectRenderer
 				PlaneStart = planeCount, PlaneCount = viewPlaneCount, Row = viewRows[index],
 				RequiredFlags = view.ShadowCastersOnly ? BatchCullFlags.ShadowCaster : BatchCullFlags.None,
 				ExcludedFlags = isShadowedLight ? excludedFlags : BatchCullFlags.None,
+				CullingMask = isShadowedLight ? shadowedLightViewMasks[index] : -1,
 			};
 			planeCount += viewPlaneCount;
 		}
@@ -111,13 +129,16 @@ public sealed partial class IndirectRenderer
 		batchCullHandle = new MarkVisibleBatchesJob
 		{
 			Cells = cells, Entries = entries, Views = batchCullViews, Planes = batchCullPlanes,
-			BatchFlags = batchCullFlags, CellCount = batchCells.CellCount, BatchCount = batchCount,
-			Draws = batchDraws, DrawCounts = batchDrawCounts, RowBounds = rowBounds,
+			BatchFlags = batchCullFlags, BatchGroups = batchCullGroups, BatchLayerBits = batchCullLayerBits, CellCount = batchCells.CellCount,
+			BatchCount = batchCount, GroupCount = batchCullGroupCount, Draws = batchDraws,
+			DrawCounts = batchDrawCounts, Keys = batchKeys, KeyCounts = batchKeyCounts,
+			GroupCounts = batchGroupCounts, RowBounds = rowBounds,
 		}.Schedule(cullViewCount, 1);
 		JobHandle.ScheduleBatchedJobs();
 		batchCullScheduled = true;
 		culledBatchCount = batchCount;
 		culledRowCount = rowCount;
+		culledGroupCount = batchCullGroupCount;
 	}
 
 	private void MarkBatchCullFlagsDirty(int batchIndex)
@@ -132,6 +153,8 @@ public sealed partial class IndirectRenderer
 		{
 			start = 0;
 			batchCullFlags.EnsureCapacity(batchCount);
+			batchCullGroups.EnsureCapacity(batchCount);
+			batchCullLayerBits.EnsureCapacity(batchCount);
 		}
 
 		if (start >= batchCount) { return; }
@@ -139,6 +162,8 @@ public sealed partial class IndirectRenderer
 		if (batchCullFlagsSource.Length < batchCount)
 		{
 			Array.Resize(ref batchCullFlagsSource, Mathf.NextPowerOfTwo(batchCount));
+			Array.Resize(ref batchCullGroupsSource, batchCullFlagsSource.Length);
+			Array.Resize(ref batchCullLayerBitsSource, batchCullFlagsSource.Length);
 		}
 
 		for (var batchIndex = start; batchIndex < batchCount; batchIndex += 1)
@@ -147,9 +172,15 @@ public sealed partial class IndirectRenderer
 			batchCullFlagsSource[batchIndex] =
 				(runtimeBatch.ShadowEligible ? BatchCullFlags.ShadowCaster : BatchCullFlags.None) |
 				(runtimeBatch.MultiDrawCaster ? BatchCullFlags.MultiDrawCaster : BatchCullFlags.None);
+			var group = runtimeBatch.MultiDrawCaster ? runtimeBatch.MultiDrawGroup : -1;
+			batchCullGroupsSource[batchIndex] = group;
+			batchCullLayerBitsSource[batchIndex] = 1 << runtimeBatch.ShadowRenderParams.layer;
+			batchCullGroupCount = Mathf.Max(batchCullGroupCount, group + 1);
 		}
 
 		NativeArray<BatchCullFlags>.Copy(batchCullFlagsSource, start, batchCullFlags, start, batchCount - start);
+		NativeArray<int>.Copy(batchCullGroupsSource, start, batchCullGroups, start, batchCount - start);
+		NativeArray<int>.Copy(batchCullLayerBitsSource, start, batchCullLayerBits, start, batchCount - start);
 		batchCullFlagsDirtyStart = batchCount;
 	}
 
@@ -161,6 +192,7 @@ public sealed partial class IndirectRenderer
 		int row,
 		BatchCullFlags requiredFlags,
 		BatchCullFlags excludedFlags,
+		int cullingMask,
 		ref int planeStart)
 	{
 		for (var index = 0; index < planeCount; index += 1)
@@ -172,7 +204,7 @@ public sealed partial class IndirectRenderer
 		var view = new BatchCullView
 		{
 			LodOrigin = lodOrigin, LodScale = lodScale, PlaneStart = planeStart, PlaneCount = planeCount,
-			Row = row, RequiredFlags = requiredFlags, ExcludedFlags = excludedFlags,
+			Row = row, RequiredFlags = requiredFlags, ExcludedFlags = excludedFlags, CullingMask = cullingMask,
 		};
 		planeStart += planeCount;
 		return view;
@@ -191,8 +223,8 @@ public sealed partial class IndirectRenderer
 
 	/// <summary>
 	/// Copies the view's draws out of the batch cull into draws, growing it,
-	/// and returns their count; reading them one by one from managed code
-	/// costs more than the copy.
+	/// and returns their count: its batches'. Reading them one by one from
+	/// managed code costs more than the copy.
 	/// </summary>
 	private int CopyViewDraws(int viewIndex, ref BatchDraw[] draws)
 	{
@@ -210,6 +242,42 @@ public sealed partial class IndirectRenderer
 		}
 
 		return count;
+	}
+
+	/// <summary>
+	/// Fills keys with the view's draws, in ascending order: 
+	/// ~group for multi-draw groups, then normal indirect batch indices
+	/// </summary>
+	private void CollectDrawKeys(int viewIndex, List<int> keys)
+	{
+		keys.Clear();
+		if (culledBatchCount == 0 || viewIndex >= culledRowCount) { return; }
+
+		var rowStart = viewIndex * culledBatchCount;
+		var keyCount = batchKeyCounts[viewIndex];
+		for (var index = 0; index < keyCount; index += 1)
+		{
+			keys.Add(batchKeys[rowStart + index]);
+		}
+	}
+
+	/// <summary>
+	/// Fills countByGroup with visible batch count of each multi draw group
+	///  or with each group's batch count if the batches were just added this frame.
+	/// </summary>
+	private void FillRowGroupCounts(int viewIndex, int[] countByGroup)
+	{
+		var groups = multiDrawCasters.Groups;
+		var culled = culledBatchCount != 0 && viewIndex < culledRowCount;
+		var rowStart = viewIndex * culledGroupCount;
+		for (var group = 0; group < countByGroup.Length; group += 1)
+		{
+			countByGroup[group] = !culled
+				? groups[group].Batches.Count
+				: group < culledGroupCount
+					? batchGroupCounts[rowStart + group]
+					: 0;
+		}
 	}
 
 	/// <summary>
@@ -231,8 +299,13 @@ public sealed partial class IndirectRenderer
 		batchCullViews.DisposeIfCreated();
 		batchCullPlanes.DisposeIfCreated();
 		batchCullFlags.DisposeIfCreated();
+		batchCullGroups.DisposeIfCreated();
+		batchCullLayerBits.DisposeIfCreated();
 		batchDraws.DisposeIfCreated();
 		batchDrawCounts.DisposeIfCreated();
+		batchKeys.DisposeIfCreated();
+		batchKeyCounts.DisposeIfCreated();
+		batchGroupCounts.DisposeIfCreated();
 		rowBounds.DisposeIfCreated();
 		batchCells.Dispose();
 	}

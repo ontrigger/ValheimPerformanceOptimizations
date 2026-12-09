@@ -52,6 +52,7 @@ namespace IndirectRendering.Burst
 		public BatchCullFlags RequiredFlags;
 		public BatchCullFlags ExcludedFlags;
 		public float LodPadding;
+		public int CullingMask;
 	}
 
 	/// <summary>
@@ -79,12 +80,21 @@ namespace IndirectRendering.Burst
 		[ReadOnly] public NativeArray<BatchCullView> Views;
 		[ReadOnly] public NativeArray<float4> Planes;
 		[ReadOnly] public NativeArray<BatchCullFlags> BatchFlags;
+		[ReadOnly] public NativeArray<int> BatchGroups;
+		[ReadOnly] public NativeArray<int> BatchLayerBits;
 		[ReadOnly] public int CellCount;
 		[ReadOnly] public int BatchCount;
+		[ReadOnly] public int GroupCount;
 
 		// Views write disjoint rows.
 		[NativeDisableParallelForRestriction] public NativeArray<BatchDraw> Draws;
 		[NativeDisableParallelForRestriction] public NativeArray<int> DrawCounts;
+		// Row r's keys start at r * BatchCount; each group's key replaces at least
+		// one batch's, so they fit.
+		[NativeDisableParallelForRestriction] public NativeArray<int> Keys;
+		[NativeDisableParallelForRestriction] public NativeArray<int> KeyCounts;
+		// Row r's per-group counts start at r * GroupCount.
+		[NativeDisableParallelForRestriction] public NativeArray<int> GroupCounts;
 		[NativeDisableParallelForRestriction] public NativeArray<BatchDraw> RowBounds;
 
 		public void Execute(int viewIndex)
@@ -142,6 +152,12 @@ namespace IndirectRendering.Burst
 			var firstBatch = -1;
 			var rowMinimum = new float3(float.MaxValue);
 			var rowMaximum = new float3(-float.MaxValue);
+			var groupStart = view.Row * GroupCount;
+			for (var group = 0; group < GroupCount; group += 1)
+			{
+				GroupCounts[groupStart + group] = 0;
+			}
+
 			for (var batchIndex = 0; batchIndex < BatchCount; batchIndex += 1)
 			{
 				var minimum = boundsMinimum[batchIndex];
@@ -157,6 +173,12 @@ namespace IndirectRendering.Burst
 				rowMaximum = math.max(rowMaximum, maximum);
 				if ((flags & view.ExcludedFlags) != 0)
 				{
+					var group = BatchGroups[batchIndex];
+					if (group >= 0)
+					{
+						GroupCounts[groupStart + group] += 1;
+					}
+
 					continue;
 				}
 
@@ -167,7 +189,30 @@ namespace IndirectRendering.Burst
 				drawCount += 1;
 			}
 
+			// ~group falls as group rises, so descending groups are ascending keys,
+			// all below the batch indices.
+			var keyCount = 0;
+			for (var group = GroupCount - 1; group >= 0; group -= 1)
+			{
+				if (GroupCounts[groupStart + group] != 0)
+				{
+					Keys[rowStart + keyCount] = ~group;
+					keyCount += 1;
+				}
+			}
+
+			for (var index = 0; index < drawCount; index += 1)
+			{
+				var drawnBatch = Draws[rowStart + index].BatchIndex;
+				if ((view.CullingMask & BatchLayerBits[drawnBatch]) != 0)
+				{
+					Keys[rowStart + keyCount] = drawnBatch;
+					keyCount += 1;
+				}
+			}
+
 			DrawCounts[view.Row] = drawCount;
+			KeyCounts[view.Row] = keyCount;
 			RowBounds[view.Row] = new BatchDraw
 			{
 				Bounds = firstBatch < 0 ? default : ToBounds(rowMinimum, rowMaximum), BatchIndex = firstBatch,

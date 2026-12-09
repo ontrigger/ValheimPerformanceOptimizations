@@ -20,7 +20,7 @@ internal sealed class MultiDrawCasterSet
 		internal uint BatchIndex;
 		internal uint IndexCount;
 		internal uint StartIndex;
-		internal uint LayerMask;
+		internal uint GroupIndex;
 	}
 
 	// The batches whose casters share a caster material.
@@ -35,16 +35,16 @@ internal sealed class MultiDrawCasterSet
 	private readonly MultiDrawCasterResolver resolver;
 	private readonly CasterGeometryBuffer geometryBuffer = new();
 	private readonly List<Group> groups = new();
+	private readonly List<int> drawOrder = new();
 	private readonly List<Batch> batchesScratch = new();
 	// Indexed by batch: the resolver's batch parameters, read by the caster
 	// shader through the batch index its instances carry.
-	private readonly List<Vector4> batchParameters = new();
+	private readonly List<MultiDrawCasterParameters> batchParameters = new();
 	// Batches below this index were checked.
 	private int scannedBatchCount;
 	private bool dirty;
 	private GraphicsBuffer batchParameterBuffer;
 	private GraphicsBuffer batchBuffer;
-	private GraphicsBuffer slotByBatchBuffer;
 
 	internal MultiDrawCasterSet(MultiDrawCasterResolver resolver)
 	{
@@ -53,18 +53,17 @@ internal sealed class MultiDrawCasterSet
 
 	internal bool HasResolver => resolver != null;
 	internal CasterGeometryBuffer GeometryBuffer => geometryBuffer;
+
 	internal IReadOnlyList<Group> Groups => groups;
+
+	// Group indices by their caster material's render queue, as of the last
+	// TryUpload, so opaque casters fill depth before alpha-tested ones draw.
+	internal IReadOnlyList<int> DrawOrder => drawOrder;
+
 	// The batches of every group, from the last TryUpload.
 	internal int BatchCount { get; private set; }
 	internal GraphicsBuffer BatchBuffer => batchBuffer;
 	internal GraphicsBuffer BatchParameterBuffer => batchParameterBuffer;
-	// Per batch, as of the last TryUpload: its slot, with its group in the
-	// top MultiDrawGroupShift bits, or MultiDrawSlotNone; see
-	// PieceFrustumCull.compute's AppendLocalMultiDraw.
-	internal GraphicsBuffer SlotByBatchBuffer => slotByBatchBuffer;
-	internal int MappedBatchCount { get; private set; }
-	private const uint MultiDrawSlotNone = 0xFFFFFFFFu;
-	private const int MultiDrawGroupShift = 24;
 
 	/// <summary>
 	/// Checks the batches added since the last scan, and sets MultiDrawCaster
@@ -78,22 +77,33 @@ internal sealed class MultiDrawCasterSet
 			var runtimeBatch = runtimeBatches[scannedBatchCount];
 			if (!runtimeBatch.ShadowEligible ||
 			    !resolver(runtimeBatch.ShadowRenderParams.material, out var casterMaterial, out var parameters) ||
-			    !casterMaterial ||
-			    !geometryBuffer.TryGetIndexRange(runtimeBatch.Mesh, runtimeBatch.SubMeshIndex, out var indexRange))
+			    !casterMaterial)
 			{
 				continue;
 			}
 
-			var group = groups.Find(candidate => candidate.Material == casterMaterial);
-			if (group == null)
+			if (!geometryBuffer.TryGetIndexRange(runtimeBatch.Mesh, runtimeBatch.SubMeshIndex, out var indexRange))
 			{
-				group = new Group { Material = casterMaterial };
-				groups.Add(group);
+			#if DEBUG
+				Debug.Log(
+					$"IndirectRenderer multi-draw: {runtimeBatch.Mesh.name} submesh {runtimeBatch.SubMeshIndex} " +
+					"can't be added to the caster geometry; its batch draws on its own.");
+			#endif
+				continue;
 			}
+
+			var groupIndex = groups.FindIndex(candidate => candidate.Material == casterMaterial);
+			if (groupIndex < 0)
+			{
+				groupIndex = groups.Count;
+				groups.Add(new Group { Material = casterMaterial });
+			}
+
+			var group = groups[groupIndex];
 
 			while (batchParameters.Count <= runtimeBatch.Index)
 			{
-				batchParameters.Add(Vector4.zero);
+				batchParameters.Add(default);
 			}
 
 			batchParameters[runtimeBatch.Index] = parameters;
@@ -103,9 +113,10 @@ internal sealed class MultiDrawCasterSet
 				BatchIndex = (uint)runtimeBatch.Index,
 				IndexCount = (uint)indexRange.IndexCount,
 				StartIndex = (uint)indexRange.StartIndex,
-				LayerMask = 1u << runtimeBatch.ShadowRenderParams.layer,
+				GroupIndex = (uint)groupIndex,
 			});
 			runtimeBatch.MultiDrawCaster = true;
+			runtimeBatch.MultiDrawGroup = groupIndex;
 			if (firstAdded < 0)
 			{
 				firstAdded = runtimeBatch.Index;
@@ -133,35 +144,25 @@ internal sealed class MultiDrawCasterSet
 		batchParameterBuffer = new GraphicsBuffer(
 			GraphicsBuffer.Target.Structured,
 			batchParameters.Count,
-			sizeof(float) * 4);
+			Marshal.SizeOf<MultiDrawCasterParameters>());
 		batchParameterBuffer.SetData(batchParameters);
 
 		var batches = batchesScratch;
 		batches.Clear();
-		var packedSlotByBatchIndex = new uint[batchParameters.Count];
-		for (var batchIndex = 0; batchIndex < packedSlotByBatchIndex.Length; batchIndex += 1)
-		{
-			packedSlotByBatchIndex[batchIndex] = MultiDrawSlotNone;
-		}
-
+		drawOrder.Clear();
 		for (var groupIndex = 0; groupIndex < groups.Count; groupIndex += 1)
 		{
 			var group = groups[groupIndex];
-			group.FirstBatch = batches.Count;
-			foreach (var batch in group.Batches)
+			var position = drawOrder.Count;
+			while (position > 0 && groups[drawOrder[position - 1]].Material.renderQueue > group.Material.renderQueue)
 			{
-				packedSlotByBatchIndex[batch.BatchIndex] = (uint)batches.Count | ((uint)groupIndex << MultiDrawGroupShift);
-				batches.Add(batch);
+				position -= 1;
 			}
-		}
 
-		GraphicsBufferX.Release(ref slotByBatchBuffer);
-		slotByBatchBuffer = new GraphicsBuffer(
-			GraphicsBuffer.Target.Structured,
-			Mathf.Max(1, packedSlotByBatchIndex.Length),
-			sizeof(uint));
-		slotByBatchBuffer.SetData(packedSlotByBatchIndex);
-		MappedBatchCount = packedSlotByBatchIndex.Length;
+			drawOrder.Insert(position, groupIndex);
+			group.FirstBatch = batches.Count;
+			batches.AddRange(group.Batches);
+		}
 
 		BatchCount = batches.Count;
 		batchBuffer = new GraphicsBuffer(
@@ -174,12 +175,11 @@ internal sealed class MultiDrawCasterSet
 
 	internal void Release()
 	{
-		MappedBatchCount = 0;
-		GraphicsBufferX.Release(ref slotByBatchBuffer);
 		geometryBuffer.Release();
 		GraphicsBufferX.Release(ref batchParameterBuffer);
 		GraphicsBufferX.Release(ref batchBuffer);
 		groups.Clear();
+		drawOrder.Clear();
 		scannedBatchCount = 0;
 		BatchCount = 0;
 		dirty = false;

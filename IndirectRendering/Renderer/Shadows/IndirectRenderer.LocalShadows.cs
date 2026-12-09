@@ -70,13 +70,14 @@ public sealed partial class IndirectRenderer
 	private readonly ContiguousRangeAllocator localShadowRows = new();
 	private readonly List<int> shadowedLightViewMasks = new();
 	private int localShadowCollection;
-	// The single-draw shadow casters added, or moved into new space, since the
-	// last recording; see NoteLocalShadowCasterChange.
-	private readonly List<(Bounds Bounds, int BatchIndex)> localShadowCasterChanges = new();
+	// The shadow casters added, or moved into new space, since the last
+	// recording; see LocalShadowView.RecordedDraws and
+	// NoteLocalShadowCasterChange.
+	private readonly List<(Bounds Bounds, int Key)> localShadowCasterChanges = new();
 	private bool localShadowCasterChangesOverflowed;
-	// Swapped with a face's recorded batches by TryUniteLocalShadowFace.
-	private List<int> localShadowCulledBatchesScratch = new();
-	private List<int> localShadowUnionBatchesScratch = new();
+	// Swapped with a face's recorded draws by TryUniteLocalShadowFace.
+	private List<int> localShadowCulledDrawsScratch = new();
+	private List<int> localShadowUnionDrawsScratch = new();
 	private readonly Plane[] localShadowPlanesScratch = new Plane[6];
 
 	private GraphicsBuffer emptyShadowArgumentsBuffer;
@@ -123,9 +124,10 @@ public sealed partial class IndirectRenderer
 
 	private sealed class LocalShadowView
 	{
-		// Sorted ascending.
-		internal List<int> RecordedBatches = new();
-		// The view's fixed multi-draws; see RecordLocalMultiDraws.
+		// ascending sorted. a means either a normal batch index 
+		// or a multidraw group index
+		internal List<int> RecordedDraws = new();
+		// The view's multi-draws; see RecordMultiDraws.
 		internal readonly MultiDrawPass MultiDraw = new();
 		internal bool NeedsRecord;
 		// A point light face's frustum, padded like its batch cull; see
@@ -134,7 +136,7 @@ public sealed partial class IndirectRenderer
 	}
 
 	// Gives each shadowed light a buffer and its view rows, or keeps the ones it
-	// has, and adds the views of those in the camera's view at their rows.
+	// has, and adds the views of those in the camera's fov at their rows.
 	// Rows never move while a light has shadows, so lights coming and going
 	// leave the others' recordings alone.
 	private void CollectShadowedLights(IReadOnlyList<Light> candidates)
@@ -292,6 +294,10 @@ public sealed partial class IndirectRenderer
 			}
 
 			RecordLocalShadowDraws(buffer);
+			if (multiDrawActive)
+			{
+				UpdateLocalMultiDrawCounts(buffer);
+			}
 		}
 	}
 
@@ -357,7 +363,7 @@ public sealed partial class IndirectRenderer
 		{
 			for (var face = 0; face < viewCount; face += 1)
 			{
-				buffer.Views[face].NeedsRecord |= TryUniteLocalShadowFace(buffer.Views[face], buffer.FirstRow + face, cullingMask);
+				buffer.Views[face].NeedsRecord |= TryUniteLocalShadowFace(buffer.Views[face], buffer.FirstRow + face);
 			}
 
 			buffer.RecordedRange = range;
@@ -396,58 +402,39 @@ public sealed partial class IndirectRenderer
 			buffer.Buffer.Clear();
 			if (multiDrawActive)
 			{
-				RecordLocalMultiDrawBarriers(buffer.Buffer);
+				RecordMultiDrawBarriers(buffer.Buffer);
 			}
 		}
 
 		for (var face = 0; face < buffer.ViewCount; face += 1)
 		{
-			CollectLocalShadowFaceBatches(buffer.FirstRow + face, cullingMask, buffer.Views[face].RecordedBatches);
+			var view = buffer.Views[face];
+			CollectDrawKeys(buffer.FirstRow + face, view.RecordedDraws);
 			RecordLocalShadowFace(buffer, face);
 		}
 
 		Profiler.EndSample();
 	}
 
-	// Fills batches with the single-draw casters found in the view, on the layers of cullingMask, in ascending order.
-	private void CollectLocalShadowFaceBatches(int viewIndex, int cullingMask, List<int> batches)
+	// Adds new draws that werent recorded last time.
+	private bool TryUniteLocalShadowFace(LocalShadowView view, int viewIndex)
 	{
-		batches.Clear();
-		// The batch cull left only shadow casters in the view, and with
-		// multiDrawActive, only the ones that do not multi-draw.
-		var drawCount = CopyViewDraws(viewIndex, ref viewDrawsScratch);
-		var draws = viewDrawsScratch;
-		for (var index = 0; index < drawCount; index += 1)
-		{
-			var batchIndex = draws[index].BatchIndex;
-			if ((cullingMask & (1 << runtimeBatches[batchIndex].ShadowRenderParams.layer)) != 0)
-			{
-				batches.Add(batchIndex);
-			}
-		}
-	}
-
-	// Adds the batches this frame's cull that weren't there on the previous rerecord
-	// Returns false when the recording already holds them all. The lists only
-	// change places, so this allocates nothing once their capacities settle.
-	private bool TryUniteLocalShadowFace(LocalShadowView view, int viewIndex, int cullingMask)
-	{
-		var culled = localShadowCulledBatchesScratch;
-		CollectLocalShadowFaceBatches(viewIndex, cullingMask, culled);
-		var recorded = view.RecordedBatches;
+		var culled = localShadowCulledDrawsScratch;
+		CollectDrawKeys(viewIndex, culled);
+		var recorded = view.RecordedDraws;
 		if (recorded.ContainsSorted(culled)) { return false; }
 
-		recorded.UnionSorted(culled, localShadowUnionBatchesScratch);
+		recorded.UnionSorted(culled, localShadowUnionDrawsScratch);
 		var limit = LocalShadowRecordingGrowthLimit * Mathf.Max(culled.Count, LocalShadowRecordingMinimumLimit);
-		if (localShadowUnionBatchesScratch.Count <= limit)
+		if (localShadowUnionDrawsScratch.Count <= limit)
 		{
-			view.RecordedBatches = localShadowUnionBatchesScratch;
-			localShadowUnionBatchesScratch = recorded;
+			view.RecordedDraws = localShadowUnionDrawsScratch;
+			localShadowUnionDrawsScratch = recorded;
 		}
 		else
 		{
-			view.RecordedBatches = culled;
-			localShadowCulledBatchesScratch = recorded;
+			view.RecordedDraws = culled;
+			localShadowCulledDrawsScratch = recorded;
 		}
 
 		return true;
@@ -502,7 +489,7 @@ public sealed partial class IndirectRenderer
 		}
 		else if (multiDrawActive)
 		{
-			RecordLocalMultiDrawBarriers(commandBuffer);
+			RecordMultiDrawBarriers(commandBuffer);
 		}
 
 		// Unity sets its caster depth bias only inside the shadow job, after this
@@ -510,20 +497,43 @@ public sealed partial class IndirectRenderer
 		commandBuffer.SetGlobalDepthBias(LocalShadowDepthBias, LocalShadowSlopeDepthBias);
 		if (multiDrawActive)
 		{
-			RecordLocalMultiDraws(commandBuffer, view.MultiDraw, viewIndex, lightOrigin);
+			RecordMultiDraws(commandBuffer, view.MultiDraw, viewIndex, view.RecordedDraws, lightOrigin);
 		}
 
-		RecordLocalShadowViewDraws(commandBuffer, viewIndex, view.RecordedBatches, lightOrigin);
+		RecordLocalShadowViewDraws(commandBuffer, viewIndex, view.RecordedDraws, lightOrigin);
 		commandBuffer.SetGlobalDepthBias(0f, 0f);
 		Profiler.EndSample();
 	}
 
 	private void NoteLocalShadowCasterChange(RuntimeBatch runtimeBatch, float3 boundsMinimum, float3 boundsMaximum)
 	{
-		if (localShadowBuffers.Count == 0 || localShadowCasterChangesOverflowed ||
-		    !runtimeBatch.ShadowEligible || (multiDrawActive && runtimeBatch.MultiDrawCaster))
+		if (localShadowBuffers.Count == 0 || localShadowCasterChangesOverflowed || !runtimeBatch.ShadowEligible)
 		{
 			return;
+		}
+
+		var bounds = new Bounds();
+		bounds.SetMinMax(boundsMinimum, boundsMaximum);
+		var isGroup = multiDrawActive && runtimeBatch.MultiDrawCaster;
+		var key = isGroup ? ~runtimeBatch.MultiDrawGroup : runtimeBatch.Index;
+		var insertIndex = localShadowCasterChanges.Count;
+		if (isGroup)
+		{
+			// A group has one change, with the union of its casters' bounds. The
+			// group changes come first.
+			insertIndex = 0;
+			while (insertIndex < localShadowCasterChanges.Count && localShadowCasterChanges[insertIndex].Key < 0)
+			{
+				var change = localShadowCasterChanges[insertIndex];
+				if (change.Key == key)
+				{
+					change.Bounds.Encapsulate(bounds);
+					localShadowCasterChanges[insertIndex] = change;
+					return;
+				}
+
+				insertIndex += 1;
+			}
 		}
 
 		if (localShadowCasterChanges.Count == MaxLocalShadowCasterChanges)
@@ -533,14 +543,15 @@ public sealed partial class IndirectRenderer
 			return;
 		}
 
-		var bounds = new Bounds();
-		bounds.SetMinMax(boundsMinimum, boundsMaximum);
-		localShadowCasterChanges.Add((bounds, runtimeBatch.Index));
+		localShadowCasterChanges.Insert(insertIndex, (bounds, key));
 	}
 
 	private void ApplyLocalShadowCasterChanges()
 	{
-		if (localShadowCasterChanges.Count == 0 && !localShadowCasterChangesOverflowed) { return; }
+		if (localShadowCasterChanges.Count == 0 && !localShadowCasterChangesOverflowed)
+		{
+			return;
+		}
 
 		foreach (var buffer in localShadowBuffers)
 		{
@@ -554,10 +565,11 @@ public sealed partial class IndirectRenderer
 			}
 
 			var reach = buffer.RecordedRange + LocalShadowMoveMargin + PointShadowCullPadding;
-			foreach (var (bounds, batchIndex) in localShadowCasterChanges)
+			foreach (var (bounds, key) in localShadowCasterChanges)
 			{
+				// A group's draws apply whatever the layers of its batches.
 				if (bounds.SqrDistance(buffer.LastCullPosition) > reach * reach ||
-				    (buffer.RecordedCullingMask & (1 << runtimeBatches[batchIndex].ShadowRenderParams.layer)) == 0)
+				    (key >= 0 && (buffer.RecordedCullingMask & (1 << runtimeBatches[key].ShadowRenderParams.layer)) == 0))
 				{
 					continue;
 				}
@@ -567,10 +579,10 @@ public sealed partial class IndirectRenderer
 					var view = buffer.Views[face];
 					if (buffer.IsPoint && !GeometryUtility.TestPlanesAABB(view.LastCullPlanes, bounds)) { continue; }
 
-					var index = view.RecordedBatches.BinarySearch(batchIndex);
+					var index = view.RecordedDraws.BinarySearch(key);
 					if (index >= 0) { continue; }
 
-					view.RecordedBatches.Insert(~index, batchIndex);
+					view.RecordedDraws.Insert(~index, key);
 					view.NeedsRecord = true;
 				}
 			}
@@ -586,11 +598,14 @@ public sealed partial class IndirectRenderer
 	private void RecordLocalShadowViewDraws(
 		CommandBuffer commandBuffer,
 		int viewIndex,
-		List<int> batches,
+		List<int> draws,
 		Vector4 lightOrigin)
 	{
-		foreach (var batchIndex in batches)
+		foreach (var batchIndex in draws)
 		{
+			// The multi-draw groups come first and record in RecordMultiDraws.
+			if (batchIndex < 0) { continue; }
+
 			var runtimeBatch = runtimeBatches[batchIndex];
 			var properties = GetViewMaterialProperties(runtimeBatch, viewIndex);
 			properties.SetVector(ShadowLightOriginId, lightOrigin);

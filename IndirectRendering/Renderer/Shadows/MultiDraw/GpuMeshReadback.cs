@@ -5,7 +5,6 @@ using UnityEngine.Rendering;
 
 namespace IndirectRendering;
 
-
 internal static class GpuMeshReadback
 {
 	internal static byte[] ReadVertexStream(Mesh mesh, int stream)
@@ -62,6 +61,7 @@ internal static class GpuMeshReadback
 		internal readonly int Stride;
 		internal readonly int Offset;
 		internal readonly int ComponentSize;
+		internal readonly int Dimension;
 
 		internal AttributeLayout(Mesh mesh, VertexAttribute attribute)
 		{
@@ -69,16 +69,20 @@ internal static class GpuMeshReadback
 			Stride = mesh.GetVertexBufferStride(mesh.GetVertexAttributeStream(attribute));
 			Offset = mesh.GetVertexAttributeOffset(attribute);
 			ComponentSize = GetFormatSize(Format);
+			Dimension = mesh.GetVertexAttributeDimension(attribute);
 		}
 	}
 
-	internal static Vector3 ReadAttribute(in AttributeLayout layout, byte[] data, int vertex)
+	internal static Vector4 ReadAttribute(in AttributeLayout layout, byte[] data, int vertex)
 	{
 		var offset = vertex * layout.Stride + layout.Offset;
-		return new Vector3(
-			ReadComponent(layout.Format, data, offset),
-			ReadComponent(layout.Format, data, offset + layout.ComponentSize),
-			ReadComponent(layout.Format, data, offset + layout.ComponentSize * 2));
+		var value = Vector4.zero;
+		for (var component = 0; component < layout.Dimension; component += 1)
+		{
+			value[component] = ReadComponent(layout.Format, data, offset + layout.ComponentSize * component);
+		}
+
+		return value;
 	}
 
 	private static int GetFormatSize(VertexAttributeFormat format)

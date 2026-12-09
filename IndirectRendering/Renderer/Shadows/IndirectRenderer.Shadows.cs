@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
-using IndirectRendering.Burst;
 using IndirectRendering.Extensions;
 using UnityEngine;
 using UnityEngine.Profiling;
@@ -24,6 +23,7 @@ public sealed partial class IndirectRenderer
 		internal uint PlaneCount;
 		// See cameraLodParameters.
 		internal Vector4 LodParameters;
+		internal uint CullingMask;
 	}
 
 	private const int ShadowCascadeSphereCaptureCount = MaxDirectionalCascades + 1;
@@ -46,8 +46,11 @@ public sealed partial class IndirectRenderer
 	private Material shadowCascadeCaptureMaterial;
 
 	private int recordedShadowVersion = -1;
+	// The directional light's, set each frame.
+	private int directionalCullingMask;
 	private int recordedShadowCullingMask;
-	// The batches the cascades' command buffers draw one by one.
+	// The draw keys the cascades' command buffers were recorded with; see
+	// CollectDrawKeys.
 	private List<int> recordedShadowBatches = new();
 	private List<int> shadowBatchesScratch = new();
 	private readonly CommandBuffer[] shadowCommandBuffers = new CommandBuffer[MaxDirectionalCascades];
@@ -109,35 +112,24 @@ public sealed partial class IndirectRenderer
 		InvalidateDirectionalShadowRecording();
 	}
 
-	/// <param name="cullingMask">The directional light's.</param>
-	private void RecordShadowPreparationCommandBuffers(int cullingMask)
+	private void RecordShadowPreparationCommandBuffers()
 	{
 		// The batch cull left only shadow casters in the directional row, and with
-		// multiDrawActive, only the ones that do not multi-draw.
+		// multiDrawActive, the ones that multi-draw only as group draws.
 		var batches = shadowBatchesScratch;
-		batches.Clear();
-		var drawCount = CopyViewDraws(DirectionalShadowCullRow, ref viewDrawsScratch);
-		var draws = viewDrawsScratch;
-		for (var index = 0; index < drawCount; index += 1)
-		{
-			var batchIndex = draws[index].BatchIndex;
-			if ((cullingMask & (1 << runtimeBatches[batchIndex].ShadowRenderParams.layer)) != 0)
-			{
-				batches.Add(batchIndex);
-			}
-		}
+		CollectDrawKeys(DirectionalShadowCullRow, batches);
 
 		// copetimizations
 		if (recordedShadowVersion == directionalShadowRecordingVersion &&
-		    recordedShadowCullingMask == cullingMask && recordedShadowBatches.SequenceEquals(batches))
+		    recordedShadowCullingMask == directionalCullingMask && recordedShadowBatches.SequenceEquals(batches))
 		{
 			return;
 		}
 
 		shadowBatchesScratch = recordedShadowBatches;
 		recordedShadowBatches = batches;
-		// Every cascade multi-draws every multi-draw batch; a batch outside a
-		// cascade has no instances in its draw there. The draw ranges are
+		// Every cascade draws everything from the directional row; a batch outside
+		// a cascade has no instances in its draw there. The draw ranges are
 		// recorded into the command buffers, so a layout change re-records them.
 		for (var cascadeIndex = 0; cascadeIndex < shadowCascadeCount; cascadeIndex += 1)
 		{
@@ -147,12 +139,18 @@ public sealed partial class IndirectRenderer
 
 			if (cascadeIndex == 0)
 			{
+				RecordShadowCascadeCapture(commandBuffer);
 				RecordShadowCull(commandBuffer);
+				if (multiDrawActive)
+				{
+					RecordCascadeMultiDrawPrepare(commandBuffer);
+				}
 			}
 
 			if (multiDrawActive)
 			{
-				RecordMultiDrawPass(commandBuffer, cascadeMultiDrawPasses[cascadeIndex], 1 + cascadeIndex, cullingMask);
+				RecordMultiDraws(
+					commandBuffer, cascadeMultiDrawPasses[cascadeIndex], 1 + cascadeIndex, batches, Vector4.zero);
 			}
 
 			RecordCascadeDraws(commandBuffer, 1 + cascadeIndex, batches);
@@ -160,10 +158,11 @@ public sealed partial class IndirectRenderer
 		}
 
 		recordedShadowVersion = directionalShadowRecordingVersion;
-		recordedShadowCullingMask = cullingMask;
+		recordedShadowCullingMask = directionalCullingMask;
 	}
 
-	// Culls every cascade's view, which are rows 1-4, right after the camera's.
+	// Culls every cascade's view, which are rows 1-4, right after the camera's,
+	// with the spheres RecordShadowCascadeCapture copied out.
 	private void RecordShadowCull(CommandBuffer commandBuffer)
 	{
 		var batchCount = runtimeBatches.Count;
@@ -172,7 +171,6 @@ public sealed partial class IndirectRenderer
 		commandBuffer.BeginSample("VPO Shadow Cull All");
 		var computeShader = shaders.FrustumCullShader;
 		commandBuffer.SetComputeIntParam(computeShader, ShadowCascadeCountId, shadowCascadeCount);
-		RecordShadowCascadeCapture(commandBuffer);
 		shadowReceiverMap.Record(commandBuffer, computeShader, shadowCascadeCount, shadowCascadeSpheresBuffer);
 		var kernel = shaders.ShadowFrustumCullKernel;
 		commandBuffer.SetComputeBufferParam(
@@ -192,31 +190,36 @@ public sealed partial class IndirectRenderer
 			computeShader, kernel, ShadowCascadeSpheresId, shadowCascadeSpheresBuffer);
 		commandBuffer.DispatchCompute(computeShader, kernel, shadowDispatchArgumentsBuffer, 0);
 		commandBuffer.EndSample("VPO Shadow Cull All");
+		RecordDepthSortShadowCascades(commandBuffer);
 	}
 
 	private void RecordShadowCascadeCapture(CommandBuffer commandBuffer)
 	{
 		// UnityShadows constants are bound for draws inside the shadow pass but
-		// not for compute dispatches, so a one-point draw copies them out. It
-		// writes no color or depth and leaves the shadow map untouched.
+		// not for compute dispatches, so a draw of one small triangle copies them
+		// out. It writes no color or depth and leaves the shadow map untouched.
 		commandBuffer.BeginSample("VPO Shadow Cascade Capture");
 		commandBuffer.SetRandomWriteTarget(ShadowCascadeCaptureWriteTarget, shadowCascadeSpheresBuffer);
 		commandBuffer.DrawProcedural(
 			Matrix4x4.identity,
 			shadowCascadeCaptureMaterial,
 			0,
-			MeshTopology.Points,
-			1);
+			MeshTopology.Triangles,
+			3);
 		commandBuffer.ClearRandomWriteTargets();
 		commandBuffer.EndSample("VPO Shadow Cascade Capture");
 	}
 
 	// The directional row covers the casters of every cascade, so a batch
 	// outside this cascade has no instances in its draw and draws nothing.
+	// batches holds draw keys; see CollectDrawKeys.
 	private void RecordCascadeDraws(CommandBuffer commandBuffer, int viewIndex, List<int> batches)
 	{
 		foreach (var batchIndex in batches)
 		{
+			// The multi-draw groups come first and record in RecordMultiDraws.
+			if (batchIndex < 0) { continue; }
+
 			var runtimeBatch = runtimeBatches[batchIndex];
 			commandBuffer.DrawMeshInstancedIndirect(
 				runtimeBatch.Mesh,
@@ -291,7 +294,7 @@ public sealed partial class IndirectRenderer
 		{
 			InstanceCount = (uint)instanceCount, BatchCount = (uint)runtimeBatches.Count,
 			VisibleStride = (uint)visibleStride, PlaneCount = (uint)shadowVolume.PlaneCount,
-			LodParameters = cameraLodParameters,
+			LodParameters = cameraLodParameters, CullingMask = (uint)directionalCullingMask,
 		};
 		ComputeDispatch.GetDimensions(
 			ComputeDispatch.GetThreadGroupCount(instanceCount, shaders.ShadowFrustumCullGroupSize),

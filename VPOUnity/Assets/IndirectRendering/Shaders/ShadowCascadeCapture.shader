@@ -11,7 +11,9 @@ Shader "Hidden/VPO/ShadowCascadeCapture"
 			ZTest Always
 			ZWrite Off
 			Cull Off
-			ColorMask 0
+			// No ColorMask 0: on Vulkan Unity then drops the fragment shader,
+			// buffer writes and all. The shadow pass has no color target, so
+			// the output goes nowhere.
 
 			CGPROGRAM
 			#pragma vertex vert
@@ -21,13 +23,28 @@ Shader "Hidden/VPO/ShadowCascadeCapture"
 
 			RWStructuredBuffer<float4> _VPOShadowCascadeCapture : register(u1);
 
+			// A small triangle around the viewport's center, drawn as three
+			// vertices. A point would rasterize nowhere on Vulkan, which has no
+			// point size without PSIZE. Every fragment writes the same values.
 			float4 vert(uint vertexId : SV_VertexID) : SV_POSITION
 			{
-				return float4(0.0, 0.0, 0.5, 1.0);
+				const float extent = 0.01;
+				float2 position = vertexId == 0 ? float2(-extent, -extent)
+					: vertexId == 1 ? float2(3.0 * extent, -extent)
+					: float2(-extent, 3.0 * extent);
+				return float4(position, 0.5, 1.0);
 			}
 
 			float4 frag(float4 position : SV_POSITION) : SV_Target
 			{
+				// Never true, but it keeps the fragment shader: in a pass without
+				// color targets Unity's Vulkan backend drops a fragment shader that
+				// can't discard, buffer writes and all.
+				if (position.x < 0.0)
+				{
+					discard;
+				}
+
 				[unroll]
 				for (uint cascade = 0; cascade < 4; cascade++)
 				{

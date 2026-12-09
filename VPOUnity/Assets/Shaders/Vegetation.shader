@@ -64,6 +64,7 @@ Shader "VPO/Vegetation"
 		#pragma multi_compile __ UNITY_LIGHT_PROBE_PROXY_VOLUME
 
 		#include "ValheimShaderCommon.cginc"
+		#include "ValheimVegetation.cginc"
 		#include "Assets/IndirectRendering/Shaders/VPOIndirect.cginc"
 
 		sampler2D _MainTex;
@@ -87,10 +88,6 @@ Shader "VPO/Vegetation"
 		float _RippleDeadzoneMin;
 		float _RippleDeadzoneMax;
 		float _PushDistance;
-		// Set by ClutterSystem: the local player's feet, and a position trailing
-		// behind them.
-		float3 _PlayerPosition;
-		float3 _PlayerOldPosition;
 		float _MossAlpha;
 		float _MossBlend;
 		float _MossNormal;
@@ -110,10 +107,6 @@ Shader "VPO/Vegetation"
 		float _PushClothMode;
 		// EnvMan's global wetness.
 		float _Wet;
-		// EnvMan blends between two winds; xyz is the direction, w the intensity.
-		float4 _GlobalWind1;
-		float4 _GlobalWind2;
-		float _GlobalWindAlpha;
 
 		struct Input
 		{
@@ -130,60 +123,6 @@ Shader "VPO/Vegetation"
 			INTERNAL_DATA
 		};
 
-		// One wind's sway (a slow lean of the whole plant, phased by its position so
-		// neighbors move out of step) and ripple (fast flutter that fades in over the
-		// deadzone around the pivot, so stems stay planted).
-		void VegetationWind(float4 wind, float3 position, float height, out float3 sway, out float3 ripple)
-		{
-			float2 speed = (wind.w * 0.5 + 0.5) * float2(_SwaySpeed, _RippleSpeed);
-			float3 origin = unity_ObjectToWorld._m03_m13_m23;
-			float swayX = sin(_Time.x * speed.x + origin.x);
-			float swayZ = sin(speed.x * _Time.x * 0.61234 + origin.z);
-			float3 phase = position * 10.0;
-			float crossWave = sin(speed.y * _Time.x * 0.61234 + phase.x + phase.y);
-			ripple = float3(
-				crossWave * sin(_Time.x * speed.y + phase.x + phase.y),
-				sin(_Time.x * speed.y + phase.z + phase.x),
-				crossWave * sin(_Time.x * speed.y + phase.z + phase.y)) * _RippleDistance;
-			float deadzone = saturate((length(position.xz) - _RippleDeadzoneMin) / (_RippleDeadzoneMax - _RippleDeadzoneMin));
-			ripple = ripple * deadzone * wind.w * float3(0.1, 0.05, 0.1);
-			// Only UV2 heights scale the ripple; mesh heights leave it whole.
-			ripple = _UV2Height ? ripple * height : ripple;
-
-			float3 direction = mul((float3x3)unity_WorldToObject, wind.xyz);
-			float heightSquared = height * height;
-			sway = swayX * direction * swayZ * _SwayDistance * heightSquared * wind.w
-				+ direction * _SwayDistance * heightSquared * wind.w * 0.5;
-		}
-
-		// Distance from a point to the segment between the player and their
-		// trailing position.
-		float VegetationPushDistance3D(float3 position, float3 start, float3 end)
-		{
-			float endDistance = distance(end, position);
-			float3 toPosition = normalize(position - start);
-			float startDistance = distance(start, position);
-			float segmentLength = distance(start, end);
-			float3 segment = normalize(end - start);
-			float3 across = normalize(cross(segment, cross(segment, toPosition)));
-			float along = dot(segment, position - start);
-			float acrossDistance = abs(dot(across, position - start));
-			float distanceToSegment = segmentLength < along ? endDistance : acrossDistance;
-			return segmentLength < 0.01 || along < 0.0 ? startDistance : distanceToSegment;
-		}
-
-		float VegetationPushDistance2D(float2 position, float2 start, float2 end)
-		{
-			float endDistance = distance(end, position);
-			float2 segment = normalize(end - start);
-			float2 across = normalize(float2(segment.y, -segment.x));
-			float along = dot(segment, position - start);
-			float acrossDistance = abs(dot(across, position - start));
-			float segmentLength = distance(start, end);
-			float distanceToSegment = segmentLength < along ? endDistance : acrossDistance;
-			return along < 0.0 || segmentLength < 0.01 ? distance(start, position) : distanceToSegment;
-		}
-
 		void vert(inout appdata_full vertex, out Input output)
 		{
 			#if defined(UNITY_PROCEDURAL_INSTANCING_ENABLED)
@@ -191,46 +130,28 @@ Shader "VPO/Vegetation"
 			#endif
 			UNITY_SETUP_INSTANCE_ID(vertex);
 			UNITY_INITIALIZE_OUTPUT(Input, output);
-			float height = saturate(vertex.vertex.y / _Height);
-			height = _UV2Height ? saturate(vertex.texcoord1.y) : height;
-			float3 sway1, ripple1, sway2, ripple2;
-			VegetationWind(_GlobalWind1, vertex.vertex.xyz, height, sway1, ripple1);
-			VegetationWind(_GlobalWind2, vertex.vertex.xyz, height, sway2, ripple2);
-			float3 ripple = lerp(ripple1, ripple2, _GlobalWindAlpha);
-			float3 sway = lerp(sway1, sway2, _GlobalWindAlpha);
-			// Sway bends around the pivot instead of stretching the mesh.
-			float4 position = float4(normalize(vertex.vertex.xyz + sway) * length(vertex.vertex.xyz) + ripple, vertex.vertex.w);
+			ValheimVegetationParameters parameters;
+			parameters.height = _Height;
+			parameters.swaySpeed = _SwaySpeed;
+			parameters.swayDistance = _SwayDistance;
+			parameters.rippleSpeed = _RippleSpeed;
+			parameters.rippleDistance = _RippleDistance;
+			parameters.rippleDeadzoneMin = _RippleDeadzoneMin;
+			parameters.rippleDeadzoneMax = _RippleDeadzoneMax;
+			parameters.pushDistance = _PushDistance;
+			parameters.pushClothMode = _PushClothMode;
+			parameters.uv2Height = _UV2Height;
+			parameters.sphereNormals = _SphereNormals;
+			parameters.sphereOffset = _SphereOffset;
+			ValheimVegetationDisplace(
+				vertex.vertex,
+				vertex.normal,
+				vertex.texcoord1.y,
+				unity_ObjectToWorld,
+				unity_WorldToObject,
+				parameters);
 
-			// The player pushes the plant away along the path they just walked,
-			// measured 1 m above their feet in cloth mode.
-			float4 worldPosition = mul(unity_ObjectToWorld, position);
-			float pushDistance = _PushClothMode > 0.5
-				? VegetationPushDistance3D(
-					worldPosition.xyz,
-					_PlayerPosition + float3(0.0, 1.0, 0.0),
-					_PlayerOldPosition + float3(0.0, 1.0, 0.0))
-				: VegetationPushDistance2D(worldPosition.xz, _PlayerPosition.xz, _PlayerOldPosition.xz);
-			if (!(1.0 < pushDistance || worldPosition.y < _PlayerPosition.y))
-			{
-				float3 pushDirection = float3(0.0, 0.0, 0.0);
-				pushDirection.xz = normalize(unity_ObjectToWorld._m03_m23 - _PlayerPosition.xz);
-				float push = 1.0 - min(pushDistance, 1.0);
-				// Cloth bulges outward; plants also bend down toward the ground.
-				float3 clothPosition = worldPosition.xyz + pushDirection * pow(push, 0.5) * _PushDistance;
-				float plantPush = height * push;
-				float3 plantPosition = worldPosition.xyz + pushDirection * plantPush * _PushDistance;
-				plantPosition.y -= plantPush * _PushDistance;
-				float3 pushedPosition = _PushClothMode > 0.5 ? clothPosition : plantPosition;
-				// Back to object space, keeping the vertex's distance from the pivot.
-				float scale = length(position);
-				position = normalize(mul(unity_WorldToObject, float4(pushedPosition, worldPosition.w))) * scale;
-			}
-			vertex.vertex = position;
-
-			float3 sphereNormal = normalize(position.xyz - float3(0.0, _SphereOffset, 0.0));
-			vertex.normal = lerp(vertex.normal, sphereNormal, _SphereNormals);
-
-			output.viewPosition = UnityObjectToViewPos(position.xyz);
+			output.viewPosition = UnityObjectToViewPos(vertex.vertex.xyz);
 			output.objectPosition = unity_ObjectToWorld._m03_m13_m23;
 		}
 

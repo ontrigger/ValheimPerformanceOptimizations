@@ -107,10 +107,10 @@ public sealed partial class IndirectRenderer
 	[Conditional("DEBUG")]
 	private static void ValidateShadowBufferStrides()
 	{
-		Debug.Assert(Marshal.SizeOf<BatchData>() == 32, "Batch data stride must be 32 bytes.");
-		Debug.Assert(Marshal.SizeOf<ShadowCullParameters>() == 32, "Shadow parameter stride must be 32 bytes.");
+		Debug.Assert(Marshal.SizeOf<BatchData>() == 36, "Batch data stride must be 36 bytes.");
+		Debug.Assert(Marshal.SizeOf<ShadowCullParameters>() == 36, "Shadow parameter stride must be 36 bytes.");
 		Debug.Assert(Marshal.SizeOf<ShadowReceiverMap.DepthTile>() == 8, "Shadow depth tile stride must be 8 bytes.");
-		Debug.Assert(Marshal.SizeOf<ViewData>() == 144, "View data stride must be 144 bytes.");
+		Debug.Assert(Marshal.SizeOf<ViewData>() == 140, "View data stride must be 140 bytes.");
 		Debug.Assert(
 			Marshal.SizeOf<ShadowReceiverMap.Parameters>() == 144,
 			"Shadow receiver parameter stride must be 144 bytes.");
