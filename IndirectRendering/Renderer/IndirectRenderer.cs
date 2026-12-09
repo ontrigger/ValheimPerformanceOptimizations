@@ -122,14 +122,18 @@ public sealed partial class IndirectRenderer : IDisposable
 
 		directionalCullingMask = directionalLight.cullingMask;
 		BuildShadowCullingPlanes(camera, directionalLight);
+		Profiler.BeginSample("CollectViews");
 		CollectViews(shadowedLights);
+		Profiler.EndSample();
 		Profiler.EndSample();
 
 		Profiler.BeginSample("InstanceUpload");
 		ApplyMovedInstances();
 		UploadInstanceChanges();
 		Profiler.EndSample();
+		Profiler.BeginSample("ValidateBatches");
 		ValidateBatchesPeriodically();
+		Profiler.EndSample();
 
 		Profiler.BeginSample("BatchLayout");
 		EnsureBatchLayout();
@@ -137,8 +141,10 @@ public sealed partial class IndirectRenderer : IDisposable
 		var instanceCount = instanceSlots.LiveCount != 0 ? instanceSlots.HighWaterMark : 0;
 		var hasShadowWork = instanceCount != 0 && shadowCascadeCount != 0;
 		// The batch cull leaves the multi-draw casters out of the shadow draws.
+		Profiler.BeginSample("MultiDrawSetup");
 		SetMultiDrawActive(hasShadowWork && TryPrepareMultiDrawCasters());
 		EnsureMultiDrawBuffers();
+		Profiler.EndSample();
 		if (instanceCount != 0)
 		{
 			Profiler.BeginSample("BatchCullSchedule");
@@ -146,19 +152,27 @@ public sealed partial class IndirectRenderer : IDisposable
 			Profiler.EndSample();
 		}
 
+		Profiler.BeginSample("ShadowReceiverResources");
 		if (hasShadowWork)
 		{
 			EnsureShadowFixedBuffers();
 		}
 
 		UpdateShadowReceiverResources(camera, directionalLight, hasShadowWork);
+		Profiler.EndSample();
 
 		if (instanceCount != 0)
 		{
 			Profiler.BeginSample("ViewCulling");
+			Profiler.BeginSample("DispatchViewCull");
 			DispatchViewCull(viewProjectionMatrix, instanceCount);
+			Profiler.EndSample();
+			Profiler.BeginSample("DepthSortCameraView");
 			DispatchDepthSortCameraView(camera);
+			Profiler.EndSample();
+			Profiler.BeginSample("PrepareLocalMultiDraws");
 			PrepareLocalMultiDraws();
+			Profiler.EndSample();
 			Profiler.EndSample();
 
 			Profiler.BeginSample("BatchCullWait");
@@ -166,7 +180,9 @@ public sealed partial class IndirectRenderer : IDisposable
 			Profiler.EndSample();
 
 			SubmitCameraDraws(camera);
+			Profiler.BeginSample("ValidateVisibleRanges");
 			ValidateVisibleRangesPeriodically();
+			Profiler.EndSample();
 		}
 
 		if (hasShadowWork)
@@ -176,18 +192,24 @@ public sealed partial class IndirectRenderer : IDisposable
 			Profiler.EndSample();
 		}
 
+		Profiler.BeginSample("ShadowAttachments");
 		UpdateShadowCommandBufferAttachments(directionalLight, hasShadowWork);
+		Profiler.EndSample();
 		if (hasShadowWork)
 		{
 			Profiler.BeginSample("ShadowPreparationRecording");
 			RecordShadowPreparationCommandBuffers();
 			if (multiDrawActive)
 			{
+				Profiler.BeginSample("CascadeMultiDrawCounts");
 				UpdateCascadeMultiDrawCounts();
+				Profiler.EndSample();
 			}
 
 			Profiler.EndSample();
+			Profiler.BeginSample("DirectionalShadowPlaceholder");
 			SubmitDirectionalShadowPlaceholder(camera);
+			Profiler.EndSample();
 		}
 
 		Profiler.BeginSample("LocalShadowRecording");
@@ -195,7 +217,9 @@ public sealed partial class IndirectRenderer : IDisposable
 		Profiler.EndSample();
 		if (hasShadowWork)
 		{
+			Profiler.BeginSample("LocalShadowPlaceholders");
 			SubmitLocalShadowPlaceholders(camera);
+			Profiler.EndSample();
 		}
 
 		Profiler.BeginSample("QueuedViews");

@@ -139,6 +139,7 @@ public sealed partial class IndirectRenderer
 	// leave the others' recordings alone.
 	private void CollectShadowedLights(IReadOnlyList<Light> candidates)
 	{
+		Profiler.BeginSample("CollectShadowedLights");
 		localShadowCollection += 1;
 		// Lights that lost their shadows free their rows before new lights take some.
 		for (var index = 0; index < candidates.Count; index += 1)
@@ -209,6 +210,8 @@ public sealed partial class IndirectRenderer
 				AddShadowedLightView(buffer.FirstRow + face, view, light.cullingMask);
 			}
 		}
+
+		Profiler.EndSample();
 	}
 
 	private void AddShadowedLightView(int row, IndirectView view, int cullingMask)
@@ -272,7 +275,9 @@ public sealed partial class IndirectRenderer
 	// maps, and their recordings still hold when they come back into view.
 	private void RecordLocalShadowCommandBuffers(bool hasShadowWork)
 	{
+		Profiler.BeginSample("ApplyLocalShadowCasterChanges");
 		ApplyLocalShadowCasterChanges();
+		Profiler.EndSample();
 		if (!hasShadowWork)
 		{
 			foreach (var buffer in localShadowBuffers)
@@ -290,10 +295,14 @@ public sealed partial class IndirectRenderer
 				AttachLocalShadowBuffer(buffer);
 			}
 
+			Profiler.BeginSample(buffer.IsPoint ? "PointShadowDraws" : "SpotShadowDraws");
 			RecordLocalShadowDraws(buffer);
+			Profiler.EndSample();
 			if (multiDrawActive)
 			{
+				Profiler.BeginSample("LocalMultiDrawCounts");
 				UpdateLocalMultiDrawCounts(buffer);
+				Profiler.EndSample();
 			}
 		}
 	}
@@ -358,16 +367,21 @@ public sealed partial class IndirectRenderer
 		    (lodOrigin - buffer.LastCullLodOrigin).sqrMagnitude > LocalShadowCameraMargin * LocalShadowCameraMargin ||
 		    buffer.LastCullLodScale != lodScale)
 		{
+			Profiler.BeginSample("LocalShadowUnite");
 			for (var face = 0; face < viewCount; face += 1)
 			{
 				buffer.Views[face].NeedsRecord |= TryUniteLocalShadowFace(buffer.Views[face], buffer.FirstRow + face);
 			}
 
+			Profiler.EndSample();
+
 			buffer.RecordedRange = range;
 			buffer.LastCullPosition = position;
 			buffer.LastCullLodOrigin = lodOrigin;
 			buffer.LastCullLodScale = lodScale;
+			Profiler.BeginSample("LocalShadowCullPlanes");
 			UpdateLocalShadowCullPlanes(buffer);
+			Profiler.EndSample();
 		}
 
 		for (var face = 0; face < viewCount; face += 1)
