@@ -1,5 +1,6 @@
 using System.Linq;
 using UnityEngine;
+using VPO = ValheimPerformanceOptimizations.ValheimPerformanceOptimizations;
 
 namespace ValheimPerformanceOptimizations.Patches.IndirectRendering;
 
