@@ -23,6 +23,8 @@ internal sealed class ShadowReceiverMap
 	{
 		internal uint MinimumDepth;
 		internal uint MaximumDepth;
+		internal uint SliceMaskLow;
+		internal uint SliceMaskHigh;
 	}
 
 	[StructLayout(LayoutKind.Sequential)]
@@ -34,6 +36,7 @@ internal sealed class ShadowReceiverMap
 		internal Vector4 LightBasisZ;
 		internal Vector4 DepthSizeAndTileSize;
 		internal Vector4 TileCountAndSettings;
+		internal Vector4 DepthSliceParameters;
 	}
 
 	private const int MapResolution = 128;
@@ -41,6 +44,7 @@ internal sealed class ShadowReceiverMap
 	private const int MapElementCount = MapCascadeStride * IndirectRenderer.MaxDirectionalCascades;
 	private const int DepthTileSize = 16;
 	private const float DepthBias = 0.25f;
+	private const int DepthSliceCount = 64;
 
 	private readonly IndirectRendererShaders shaders;
 	private readonly Parameters[] parameters = new Parameters[1];
@@ -167,8 +171,9 @@ internal sealed class ShadowReceiverMap
 		var lightBasisY = lightTransform.up;
 		var lightBasisZ = lightTransform.forward;
 		var gpuProjection = GL.GetGPUProjectionMatrix(camera.projectionMatrix, false);
-		var rawShadowFar = ProjectRawDepth(
-			gpuProjection, Mathf.Max(shadowFar, camera.nearClipPlane * 2f));
+		var near = camera.nearClipPlane;
+		var far = Mathf.Max(shadowFar, near * 2f);
+		var rawShadowFar = ProjectRawDepth(gpuProjection, far);
 		var rawDepthDirection = ProjectRawDepth(gpuProjection, camera.nearClipPlane) >= rawShadowFar ? 1f : -1f;
 		parameters[0] = new Parameters
 		{
@@ -186,6 +191,13 @@ internal sealed class ShadowReceiverMap
 				tileCountY,
 				DepthBias,
 				0f),
+			// A perspective projection's raw depth is m23 / viewDepth - m22, so
+			// viewDepth = m23 / (raw + m22). Slices are log-spaced from near to far.
+			DepthSliceParameters = new Vector4(
+				gpuProjection.m23,
+				gpuProjection.m22,
+				Mathf.Log(near),
+				DepthSliceCount / Mathf.Log(far / near)),
 		};
 		parametersBuffer.SetData(parameters);
 		return tilesReplaced;

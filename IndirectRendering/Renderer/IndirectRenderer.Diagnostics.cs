@@ -108,11 +108,11 @@ public sealed partial class IndirectRenderer
 	{
 		Debug.Assert(Marshal.SizeOf<BatchData>() == 36, "Batch data stride must be 36 bytes.");
 		Debug.Assert(Marshal.SizeOf<ShadowCullParameters>() == 36, "Shadow parameter stride must be 36 bytes.");
-		Debug.Assert(Marshal.SizeOf<ShadowReceiverMap.DepthTile>() == 8, "Shadow depth tile stride must be 8 bytes.");
+		Debug.Assert(Marshal.SizeOf<ShadowReceiverMap.DepthTile>() == 16, "Shadow depth tile stride must be 16 bytes.");
 		Debug.Assert(Marshal.SizeOf<ViewData>() == 140, "View data stride must be 140 bytes.");
 		Debug.Assert(
-			Marshal.SizeOf<ShadowReceiverMap.Parameters>() == 144,
-			"Shadow receiver parameter stride must be 144 bytes.");
+			Marshal.SizeOf<ShadowReceiverMap.Parameters>() == 160,
+			"Shadow receiver parameter stride must be 160 bytes.");
 		Debug.Assert(IndirectArgumentWordCount == 5, "Indirect indexed draw arguments must contain five uints.");
 	}
 

@@ -23,6 +23,8 @@
 #define SHADOW_RECEIVER_MAP_LEVEL_COUNT 8
 #define SHADOW_RECEIVER_MAP_CASCADE_STRIDE 21845
 #define SHADOW_RECEIVER_DEPTH_TILE_SIZE 16
+// Log-spaced view depth slices per tile, as a 64-bit mask of the occupied ones.
+#define SHADOW_RECEIVER_DEPTH_SLICE_COUNT 64
 #define SHADOW_RECEIVER_SLAB_SEGMENT_CELL_EXTENT 4.0
 #define SHADOW_RECEIVER_MAX_SLAB_SEGMENTS 128
 // A receiver box is marked at the finest level where it spans at most this
@@ -53,6 +55,8 @@ struct ShadowDepthTile
 {
 	uint minimumDepth;
 	uint maximumDepth;
+	// Bit s set when a sample lies in depth slice s.
+	uint2 sliceMask;
 };
 
 // Unity's split spheres captured on the GPU this frame: [0..3] = world center and
@@ -308,22 +312,22 @@ bool CanShadowCascade(float4 lightSphere, float2 footprintCenter, float2 footpri
 // offsets from it, so the sphere grown by that spread bounds the cross-section.
 // The rest of the slab is outside the sphere, so the cascade never samples it.
 bool GetShadowCascadeSlabRange(
-	float3 minimumDepthCorners[4],
-	float3 maximumDepthCorners[4],
+	float3 nearCorners[4],
+	float3 farCorners[4],
 	float4 lightSphere,
 	out float2 range)
 {
-	float3 nearCenter = (minimumDepthCorners[0] + minimumDepthCorners[1] +
-		minimumDepthCorners[2] + minimumDepthCorners[3]) * 0.25;
-	float3 farCenter = (maximumDepthCorners[0] + maximumDepthCorners[1] +
-		maximumDepthCorners[2] + maximumDepthCorners[3]) * 0.25;
+	float3 nearCenter = (nearCorners[0] + nearCorners[1] +
+		nearCorners[2] + nearCorners[3]) * 0.25;
+	float3 farCenter = (farCorners[0] + farCorners[1] +
+		farCorners[2] + farCorners[3]) * 0.25;
 	float spread = 0.0;
 	[unroll]
 	for (uint corner = 0; corner < 4; corner += 1)
 	{
 		spread = max(spread, max(
-			length(minimumDepthCorners[corner] - nearCenter),
-			length(maximumDepthCorners[corner] - farCenter)));
+			length(nearCorners[corner] - nearCenter),
+			length(farCorners[corner] - farCenter)));
 	}
 
 	// Padded like CanSampleShadowCascade's sphere test, plus a centimeter for
@@ -370,16 +374,47 @@ bool IsValidShadowDepthSample(ShadowReceiverParameters parameters, float rawDept
 	return parameters.lightBasisX.w * (rawDepth - parameters.depthSizeAndTileSize.w) > 1e-7;
 }
 
-// Light-space positions of the tile's four corner rays at its minimum and
-// maximum raw depth. Any depth sub-range of the slab is covered by lerping
-// along these rays, so the matrix work happens once per tile.
+float GetShadowViewDepth(ShadowReceiverParameters parameters, float rawDepth)
+{
+	return parameters.depthSliceParameters.x / (rawDepth + parameters.depthSliceParameters.y);
+}
+
+uint GetShadowDepthSlice(ShadowReceiverParameters parameters, float viewDepth)
+{
+	float slice = (log(max(viewDepth, 1e-6)) - parameters.depthSliceParameters.z) *
+		parameters.depthSliceParameters.w;
+	return (uint)clamp(floor(slice), 0.0, SHADOW_RECEIVER_DEPTH_SLICE_COUNT - 1.0);
+}
+
+float GetShadowDepthSliceStart(ShadowReceiverParameters parameters, uint slice)
+{
+	return exp(parameters.depthSliceParameters.z + slice / parameters.depthSliceParameters.w);
+}
+
+// Bits [0, count) of a slice mask.
+uint2 GetSliceMaskBelow(uint count)
+{
+	return uint2(
+		count >= 32 ? 0xffffffff : (1u << count) - 1u,
+		count <= 32 ? 0u : (count >= 64 ? 0xffffffff : (1u << (count - 32)) - 1u));
+}
+
+// The mask must not be empty.
+uint GetFirstSlice(uint2 mask)
+{
+	return mask.x != 0 ? firstbitlow(mask.x) : 32 + firstbitlow(mask.y);
+}
+
+// Light-space positions of the tile's four corner rays at the raw depths of its
+// nearest and farthest samples. Any depth sub-range of the slab is covered by
+// lerping along these rays, so the matrix work happens once per tile.
 bool GetShadowReceiverTileCorners(
 	ShadowReceiverParameters parameters,
 	uint2 tileCoordinate,
-	float minimumDepth,
-	float maximumDepth,
-	out float3 minimumDepthCorners[4],
-	out float3 maximumDepthCorners[4])
+	float nearRawDepth,
+	float farRawDepth,
+	out float3 nearCorners[4],
+	out float3 farCorners[4])
 {
 	uint2 depthSize = (uint2)parameters.depthSizeAndTileSize.xy;
 	uint tileSize = (uint)parameters.depthSizeAndTileSize.z;
@@ -393,22 +428,22 @@ bool GetShadowReceiverTileCorners(
 		uint2 pixel = uint2(
 			(corner & 1) == 0 ? minimumPixel.x : maximumPixel.x,
 			(corner & 2) == 0 ? minimumPixel.y : maximumPixel.y);
-		float3 minimumWorld;
-		float3 maximumWorld;
-		bool minimumValid = ReconstructShadowDepthWorldPosition(parameters, pixel, minimumDepth, minimumWorld);
-		bool maximumValid = ReconstructShadowDepthWorldPosition(parameters, pixel, maximumDepth, maximumWorld);
-		valid = valid && minimumValid && maximumValid;
-		minimumDepthCorners[corner] = float3(
-			dot(minimumWorld, parameters.lightBasisX.xyz),
-			dot(minimumWorld, parameters.lightBasisY.xyz),
-			dot(minimumWorld, parameters.lightBasisZ.xyz));
-		maximumDepthCorners[corner] = float3(
-			dot(maximumWorld, parameters.lightBasisX.xyz),
-			dot(maximumWorld, parameters.lightBasisY.xyz),
-			dot(maximumWorld, parameters.lightBasisZ.xyz));
+		float3 nearWorld;
+		float3 farWorld;
+		bool nearValid = ReconstructShadowDepthWorldPosition(parameters, pixel, nearRawDepth, nearWorld);
+		bool farValid = ReconstructShadowDepthWorldPosition(parameters, pixel, farRawDepth, farWorld);
+		valid = valid && nearValid && farValid;
+		nearCorners[corner] = float3(
+			dot(nearWorld, parameters.lightBasisX.xyz),
+			dot(nearWorld, parameters.lightBasisY.xyz),
+			dot(nearWorld, parameters.lightBasisZ.xyz));
+		farCorners[corner] = float3(
+			dot(farWorld, parameters.lightBasisX.xyz),
+			dot(farWorld, parameters.lightBasisY.xyz),
+			dot(farWorld, parameters.lightBasisZ.xyz));
 	}
 
-	return true;
+	return valid;
 }
 
 // Marks the receiver cells the box touches, at the finest level where it
@@ -527,6 +562,7 @@ void ClearShadowReceiverMap(uint3 dispatchThreadId : SV_DispatchThreadID)
 
 groupshared uint _ShadowDepthTileMinimum;
 groupshared uint _ShadowDepthTileMaximum;
+groupshared uint2 _ShadowDepthTileSliceMask;
 
 // Each thread reduces a 2x2 pixel quad, so a tile takes a quarter of the
 // groupshared atomics.
@@ -543,6 +579,7 @@ void BuildShadowDepthTiles(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_
 	{
 		_ShadowDepthTileMinimum = 0xffffffff;
 		_ShadowDepthTileMaximum = 0;
+		_ShadowDepthTileSliceMask = 0;
 	}
 	GroupMemoryBarrierWithGroupSync();
 
@@ -551,8 +588,9 @@ void BuildShadowDepthTiles(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_
 		// Raw depth is non-negative, so its bit pattern orders like the float.
 		uint minimumDepth = 0xffffffff;
 		uint maximumDepth = 0;
+		uint2 sliceMask = 0;
 		[unroll]
-		for (uint quad = 0; quad < 4; quad++)
+		for (uint quad = 0; quad < 4; quad += 1)
 		{
 			uint2 pixel = quadPixel + uint2(quad & 1, quad >> 1);
 			if (pixel.x < depthSize.x && pixel.y < depthSize.y)
@@ -562,6 +600,8 @@ void BuildShadowDepthTiles(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_
 				{
 					minimumDepth = min(minimumDepth, asuint(rawDepth));
 					maximumDepth = max(maximumDepth, asuint(rawDepth));
+					uint slice = GetShadowDepthSlice(parameters, GetShadowViewDepth(parameters, rawDepth));
+					sliceMask |= slice < 32 ? uint2(1u << slice, 0) : uint2(0, 1u << (slice - 32));
 				}
 			}
 		}
@@ -570,6 +610,8 @@ void BuildShadowDepthTiles(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_
 		{
 			InterlockedMin(_ShadowDepthTileMinimum, minimumDepth);
 			InterlockedMax(_ShadowDepthTileMaximum, maximumDepth);
+			InterlockedOr(_ShadowDepthTileSliceMask.x, sliceMask.x);
+			InterlockedOr(_ShadowDepthTileSliceMask.y, sliceMask.y);
 		}
 	}
 
@@ -580,9 +622,85 @@ void BuildShadowDepthTiles(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_
 		uint tileIndex = tileCoordinate.x + tileCoordinate.y * tileCountX;
 		_ShadowDepthTiles[tileIndex].minimumDepth = _ShadowDepthTileMinimum;
 		_ShadowDepthTiles[tileIndex].maximumDepth = _ShadowDepthTileMaximum;
+		_ShadowDepthTiles[tileIndex].sliceMask = _ShadowDepthTileSliceMask;
 	}
 }
 
+// Marks the receiver cells of one slab: the tile's frustum between two
+// cross-sections, given by its four corner rays' light-space points.
+void ScatterShadowReceiverSlab(
+	float4 lightSpheres[MAX_DIRECTIONAL_CASCADES],
+	uint cascadeCount,
+	float3 nearCorners[4],
+	float3 farCorners[4])
+{
+	float3 fullMinimumLight = nearCorners[0];
+	float3 fullMaximumLight = nearCorners[0];
+	[unroll]
+	for (uint corner = 0; corner < 4; corner += 1)
+	{
+		fullMinimumLight = min(fullMinimumLight, min(nearCorners[corner], farCorners[corner]));
+		fullMaximumLight = max(fullMaximumLight, max(nearCorners[corner], farCorners[corner]));
+	}
+
+	for (uint cascadeIndex = 0; cascadeIndex < cascadeCount; cascadeIndex += 1)
+	{
+		if (!CanSampleShadowCascade(lightSpheres, cascadeIndex, fullMinimumLight, fullMaximumLight))
+		{
+			continue;
+		}
+
+		float2 range;
+		if (!GetShadowCascadeSlabRange(nearCorners, farCorners, lightSpheres[cascadeIndex], range))
+		{
+			continue;
+		}
+
+		// Equal world-space segments along the corner rays keep each segment's
+		// light-space box a few cells wide; their union still covers the slab.
+		float3 rangeMinimum = 3.402823e+38;
+		float3 rangeMaximum = -3.402823e+38;
+		[unroll]
+		for (uint rangeCorner = 0; rangeCorner < 4; rangeCorner += 1)
+		{
+			float3 start = lerp(nearCorners[rangeCorner], farCorners[rangeCorner], range.x);
+			float3 end = lerp(nearCorners[rangeCorner], farCorners[rangeCorner], range.y);
+			rangeMinimum = min(rangeMinimum, min(start, end));
+			rangeMaximum = max(rangeMaximum, max(start, end));
+		}
+
+		float3 domain = GetShadowReceiverDomain(lightSpheres[cascadeIndex]);
+		float2 footprint = (rangeMaximum.xy - rangeMinimum.xy) / domain.z;
+		uint segmentCount = clamp(
+			(uint)ceil(max(footprint.x, footprint.y) / SHADOW_RECEIVER_SLAB_SEGMENT_CELL_EXTENT),
+			1u,
+			(uint)SHADOW_RECEIVER_MAX_SLAB_SEGMENTS);
+		for (uint segmentIndex = 0; segmentIndex < segmentCount; segmentIndex += 1)
+		{
+			float first = lerp(range.x, range.y, (float)segmentIndex / segmentCount);
+			float second = lerp(range.x, range.y, (float)(segmentIndex + 1) / segmentCount);
+			float3 segmentMinimum = 3.402823e+38;
+			float3 segmentMaximum = -3.402823e+38;
+			[unroll]
+			for (uint segmentCorner = 0; segmentCorner < 4; segmentCorner += 1)
+			{
+				float3 start = lerp(nearCorners[segmentCorner], farCorners[segmentCorner], first);
+				float3 end = lerp(nearCorners[segmentCorner], farCorners[segmentCorner], second);
+				segmentMinimum = min(segmentMinimum, min(start, end));
+				segmentMaximum = max(segmentMaximum, max(start, end));
+			}
+
+			if (CanSampleShadowCascade(lightSpheres, cascadeIndex, segmentMinimum, segmentMaximum))
+			{
+				MarkShadowReceiverBox(domain, cascadeIndex, segmentMinimum, segmentMaximum);
+			}
+		}
+	}
+}
+
+// A tile's samples can sit at very different depths, such as a post in front
+// of a distant hill. Its min-max slab would be mostly empty space, and long,
+// so only the runs of occupied depth slices are scattered.
 [numthreads(8, 8, 1)]
 void ScatterShadowReceivers(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
@@ -608,87 +726,66 @@ void ScatterShadowReceivers(uint3 dispatchThreadId : SV_DispatchThreadID)
 		return;
 	}
 
-	float3 minimumDepthCorners[4];
-	float3 maximumDepthCorners[4];
+	// The tile's nearest and farthest samples, in view depth and raw depth.
+	float firstRawDepth = asfloat(tile.minimumDepth);
+	float secondRawDepth = asfloat(tile.maximumDepth);
+	float firstViewDepth = GetShadowViewDepth(parameters, firstRawDepth);
+	float secondViewDepth = GetShadowViewDepth(parameters, secondRawDepth);
+	bool firstIsNear = firstViewDepth <= secondViewDepth;
+	float nearViewDepth = firstIsNear ? firstViewDepth : secondViewDepth;
+	float farViewDepth = firstIsNear ? secondViewDepth : firstViewDepth;
+
+	float3 nearCorners[4];
+	float3 farCorners[4];
 	if (!GetShadowReceiverTileCorners(
 		parameters,
 		tileCoordinate,
-		asfloat(tile.minimumDepth),
-		asfloat(tile.maximumDepth),
-		minimumDepthCorners,
-		maximumDepthCorners))
+		firstIsNear ? firstRawDepth : secondRawDepth,
+		firstIsNear ? secondRawDepth : firstRawDepth,
+		nearCorners,
+		farCorners))
 	{
 		return;
 	}
 
 	float4 lightSpheres[MAX_DIRECTIONAL_CASCADES];
 	[unroll]
-	for (uint sphereIndex = 0; sphereIndex < MAX_DIRECTIONAL_CASCADES; sphereIndex++)
+	for (uint sphereIndex = 0; sphereIndex < MAX_DIRECTIONAL_CASCADES; sphereIndex += 1)
 	{
 		lightSpheres[sphereIndex] = GetLightSpaceShadowCascadeSphere(parameters, sphereIndex);
 	}
 
-	float3 fullMinimumLight = minimumDepthCorners[0];
-	float3 fullMaximumLight = minimumDepthCorners[0];
-	[unroll]
-	for (uint corner = 0; corner < 4; corner++)
+	// Points on a corner ray are linear in view depth, so a run's cross-sections
+	// lerp between the tile's nearest and farthest. The first run starts at the
+	// nearest sample and the last ends at the farthest; the slice bounds between
+	// are padded against log and exp rounding.
+	float depthSpan = farViewDepth - nearViewDepth;
+	uint2 remaining = depthSpan > farViewDepth * 1e-5 ? tile.sliceMask : uint2(1, 0);
+	bool firstRun = true;
+	while (any(remaining != 0))
 	{
-		fullMinimumLight = min(fullMinimumLight, min(minimumDepthCorners[corner], maximumDepthCorners[corner]));
-		fullMaximumLight = max(fullMaximumLight, max(minimumDepthCorners[corner], maximumDepthCorners[corner]));
-	}
+		uint firstSlice = GetFirstSlice(remaining);
+		uint2 gaps = ~remaining & ~GetSliceMaskBelow(firstSlice);
+		uint endSlice = any(gaps != 0) ? GetFirstSlice(gaps) : SHADOW_RECEIVER_DEPTH_SLICE_COUNT;
+		remaining &= ~GetSliceMaskBelow(endSlice);
+		bool lastRun = !any(remaining != 0);
 
-	for (uint cascadeIndex = 0; cascadeIndex < cascadeCount; cascadeIndex++)
-	{
-		if (!CanSampleShadowCascade(lightSpheres, cascadeIndex, fullMinimumLight, fullMaximumLight))
-		{
-			continue;
-		}
+		float startFraction = firstRun ? 0.0 : saturate(
+			(GetShadowDepthSliceStart(parameters, firstSlice) * 0.999 - nearViewDepth) / depthSpan);
+		float endFraction = lastRun ? 1.0 : saturate(
+			(GetShadowDepthSliceStart(parameters, endSlice) * 1.001 - nearViewDepth) / depthSpan);
+		firstRun = false;
 
-		float2 range;
-		if (!GetShadowCascadeSlabRange(minimumDepthCorners, maximumDepthCorners, lightSpheres[cascadeIndex], range))
-		{
-			continue;
-		}
-
-		// Equal world-space segments along the corner rays keep each segment's
-		// light-space box a few cells wide; their union still covers the slab.
-		float3 rangeMinimum = 3.402823e+38;
-		float3 rangeMaximum = -3.402823e+38;
+		float3 runNearCorners[4];
+		float3 runFarCorners[4];
 		[unroll]
-		for (uint rangeCorner = 0; rangeCorner < 4; rangeCorner += 1)
+		for (uint corner = 0; corner < 4; corner += 1)
 		{
-			float3 start = lerp(minimumDepthCorners[rangeCorner], maximumDepthCorners[rangeCorner], range.x);
-			float3 end = lerp(minimumDepthCorners[rangeCorner], maximumDepthCorners[rangeCorner], range.y);
-			rangeMinimum = min(rangeMinimum, min(start, end));
-			rangeMaximum = max(rangeMaximum, max(start, end));
+			runNearCorners[corner] = lerp(nearCorners[corner], farCorners[corner], startFraction);
+			runFarCorners[corner] = lerp(nearCorners[corner], farCorners[corner], endFraction);
 		}
 
-		float3 domain = GetShadowReceiverDomain(lightSpheres[cascadeIndex]);
-		float2 footprint = (rangeMaximum.xy - rangeMinimum.xy) / domain.z;
-		uint segmentCount = clamp(
-			(uint)ceil(max(footprint.x, footprint.y) / SHADOW_RECEIVER_SLAB_SEGMENT_CELL_EXTENT),
-			1u,
-			(uint)SHADOW_RECEIVER_MAX_SLAB_SEGMENTS);
-		for (uint segmentIndex = 0; segmentIndex < segmentCount; segmentIndex += 1)
-		{
-			float first = lerp(range.x, range.y, (float)segmentIndex / segmentCount);
-			float second = lerp(range.x, range.y, (float)(segmentIndex + 1) / segmentCount);
-			float3 segmentMinimum = 3.402823e+38;
-			float3 segmentMaximum = -3.402823e+38;
-			[unroll]
-			for (uint segmentCorner = 0; segmentCorner < 4; segmentCorner++)
-			{
-				float3 start = lerp(minimumDepthCorners[segmentCorner], maximumDepthCorners[segmentCorner], first);
-				float3 end = lerp(minimumDepthCorners[segmentCorner], maximumDepthCorners[segmentCorner], second);
-				segmentMinimum = min(segmentMinimum, min(start, end));
-				segmentMaximum = max(segmentMaximum, max(start, end));
-			}
-
-			if (CanSampleShadowCascade(lightSpheres, cascadeIndex, segmentMinimum, segmentMaximum))
-			{
-				MarkShadowReceiverBox(domain, cascadeIndex, segmentMinimum, segmentMaximum);
-			}
-		}
+		ScatterShadowReceiverSlab(lightSpheres, cascadeCount, runNearCorners, runFarCorners);
 	}
 }
 

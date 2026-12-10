@@ -47,6 +47,9 @@ struct ShadowReceiverParameters
 	float4 depthSizeAndTileSize;
 	// xy tile counts, z receiver depth bias, w unused.
 	float4 tileCountAndSettings;
+	// View depth is x / (raw depth + y). Depth slice of view depth d is
+	// (log(d) - z) * w.
+	float4 depthSliceParameters;
 };
 
 StructuredBuffer<ShadowReceiverParameters> _ShadowReceiverParameters;
