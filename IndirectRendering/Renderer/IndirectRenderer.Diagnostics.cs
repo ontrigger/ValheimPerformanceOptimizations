@@ -80,7 +80,10 @@ public sealed partial class IndirectRenderer
 		indirectArgumentsBuffer.GetData(arguments, 0, 0, arguments.Length);
 		var overflowCount = 0;
 		var details = new System.Text.StringBuilder();
-		for (var row = 0; row < rowCount; row += 1)
+		// With occlusion the camera's row is culled by a command buffer that runs
+		// after this, so it still holds last frame's counts against this frame's layout.
+		var firstRow = occlusionActive ? 1 : 0;
+		for (var row = firstRow; row < rowCount; row += 1)
 		{
 			for (var batchIndex = 0; batchIndex < batchCount; batchIndex += 1)
 			{

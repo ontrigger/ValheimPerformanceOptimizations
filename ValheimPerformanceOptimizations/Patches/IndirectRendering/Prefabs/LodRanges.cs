@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using IndirectRendering;
 using UnityEngine;
+using UnityEngine.Pool;
 
 namespace ValheimPerformanceOptimizations.Patches.IndirectRendering;
 
@@ -19,8 +20,10 @@ internal static class LodRanges
 	{
 		var root = prefab.transform;
 		var rootScale = LodRange.MaxAbs(root.lossyScale);
-		var assigned = new HashSet<IndirectInstance>();
-		foreach (var lodGroup in prefab.GetComponentsInChildren<LODGroup>(true))
+		using var assignedHandle = HashSetPool<IndirectInstance>.Get(out var assigned);
+		using var lodGroupsHandle = ListPool<LODGroup>.Get(out var lodGroups);
+		prefab.GetComponentsInChildren(true, lodGroups);
+		foreach (var lodGroup in lodGroups)
 		{
 			if (!lodGroup.enabled)
 			{

@@ -7,6 +7,8 @@ using BepInEx.Logging;
 using HarmonyLib;
 using IndirectRendering;
 using UnityEngine;
+using UnityEngine.Pool;
+using UnityEngine.Profiling;
 using UnityEngine.Rendering;
 using VPO = ValheimPerformanceOptimizations.ValheimPerformanceOptimizations;
 
@@ -22,6 +24,9 @@ internal static class IndirectRendererPatches
 	internal static ConfigEntry<float> MinimumScreenPercentage { get; private set; }
 	internal static ConfigEntry<bool> OcclusionCulling { get; private set; }
 	internal static ConfigEntry<string> OpaqueAlphaMaterials { get; private set; }
+	private static ConfigEntry<float> _registrationBudgetMilliseconds;
+
+	private static readonly Queue<ZNetView> PendingRegistrations = new();
 
 	private static bool _initialized;
 	private static List<GameObject> _vanillaPrefabs;
@@ -53,13 +58,20 @@ internal static class IndirectRendererPatches
 			section,
 			"Occlusion culling",
 			true,
-			"Skip indirect instances hidden behind what the camera already drew. Deferred rendering only.");
+			"Skip drawing instances behind visible geometry.");
 		OpaqueAlphaMaterials = configFile.Bind(
 			section,
 			"Opaque alpha materials",
 			PieceMaterialReplacer.DefaultOpaqueAlphaMaterials,
 			"Comma-separated material names whose albedo has an alpha channel that never falls below the cutoff. " +
 			"They draw without the alpha test, which also lets their shadows use multi-draw. Takes effect after a restart.");
+		_registrationBudgetMilliseconds = configFile.Bind(
+			section,
+			"Location registration budget (ms)",
+			2f,
+			new ConfigDescription(
+				"How much time to spend per frame converting vanilla instances into VPO optimized instances.",
+				new AcceptableValueRange<float>(0.1f, 1000f)));
 		Enabled.SettingChanged += (_, _) => ApplyEnabled();
 		MinimumScreenPercentage.SettingChanged += (_, _) =>
 			VPOIndirectRenderer.Renderer?.SetMinimumScreenFraction(MinimumScreenPercentage.Value * 0.01f);
@@ -82,8 +94,9 @@ internal static class IndirectRendererPatches
 
 	[HarmonyPatch(typeof(ZNetScene), nameof(ZNetScene.Update))]
 	[HarmonyPostfix]
-	private static void ZNetSceneUpdatePostfix()
+	private static void ZNetSceneUpdatePostfix(ZNetScene __instance)
 	{
+		DrainPendingRegistrations(__instance);
 		if (_toggleShortcut.Value.IsDown())
 		{
 			Enabled.Value = !Enabled.Value;
@@ -135,6 +148,7 @@ internal static class IndirectRendererPatches
 			__instance.gameObject.AddComponent<VPOIndirectRenderer>();
 		}
 
+		PendingRegistrations.Clear();
 		VPOIndirectRenderer.Renderer.ResetScene();
 		VPOIndirectRenderer.Renderer.SetEnabled(Enabled.Value);
 
@@ -159,11 +173,13 @@ internal static class IndirectRendererPatches
 			var excludedRenderers = DynamicPieceRenderers.CollectExcluded(prefab);
 			// Destructibles include vegetation and props with shaders we have no
 			// indirect version of; skipping those is expected, not worth a warning.
+			Profiler.BeginSample("Prefab registration");
 			var registered = TryRegisterPrefab(
 				prefab,
 				excludedRenderers,
 				isPiece,
 				out var failureReason);
+			Profiler.EndSample();
 			if (registered)
 			{
 				RegisteredPrefabHashes.Add(prefab.name.GetStableHashCode());
@@ -268,13 +284,36 @@ internal static class IndirectRendererPatches
 			return;
 		}
 
-		var gameObject = __instance.gameObject;
+		PendingRegistrations.Enqueue(__instance);
+	}
 
-		TryRegisterPrefab(
-			gameObject,
-			DynamicPieceRenderers.CollectExcluded(gameObject),
-			false,
-			out _);
+	private static void DrainPendingRegistrations(ZNetScene scene)
+	{
+		if (PendingRegistrations.Count == 0 || VPOIndirectRenderer.Renderer == null)
+		{
+			return;
+		}
+
+		var stopwatch = Stopwatch.StartNew();
+		var budgetMilliseconds = scene.InLoadingScreen() ? double.MaxValue : _registrationBudgetMilliseconds.Value;
+		while (PendingRegistrations.Count > 0)
+		{
+			var view = PendingRegistrations.Dequeue();
+			if (view && !view.TryGetComponent<VPOBatchedPrefab>(out _))
+			{
+				var gameObject = view.gameObject;
+				TryRegisterPrefab(
+					gameObject,
+					DynamicPieceRenderers.CollectExcluded(gameObject),
+					false,
+					out _);
+			}
+
+			if (stopwatch.Elapsed.TotalMilliseconds >= budgetMilliseconds)
+			{
+				return;
+			}
+		}
 	}
 
 	// Fish hides itself through SetVisible, which the batched prefab does not see; mirror it here.
@@ -288,25 +327,34 @@ internal static class IndirectRendererPatches
 		}
 	}
 
-	private static void ReplaceCompatibleMaterials(MeshRenderer renderer)
+	private static readonly Dictionary<Material, bool> HasShadowCasterPassByMaterial = new();
+
+#if DEBUG
+	private const bool BuildFailureReasons = true;
+#else
+	private const bool BuildFailureReasons = false;
+#endif
+
+	private static Material[] ReplaceCompatibleMaterials(MeshRenderer renderer, List<Material> materials)
 	{
-		var materials = renderer.sharedMaterials;
-		var changed = false;
-		for (var index = 0; index < materials.Length; index += 1)
+		Material[] original = null;
+		for (var index = 0; index < materials.Count; index += 1)
 		{
 			if (!PieceMaterialReplacer.TryCreate(materials[index], out var replacement))
 			{
 				continue;
 			}
 
+			original ??= materials.ToArray();
 			materials[index] = replacement;
-			changed = true;
 		}
 
-		if (changed)
+		if (original != null)
 		{
-			renderer.sharedMaterials = materials;
+			renderer.sharedMaterials = materials.ToArray();
 		}
+
+		return original;
 	}
 
 	private static bool TryRegisterPrefab(
@@ -316,8 +364,11 @@ internal static class IndirectRendererPatches
 		out string failureReason)
 	{
 		failureReason = null;
-		var renderers = FindBatchRenderers(prefab, excludedRenderers);
-		if (renderers.Count == 0)
+		using var allRenderersHandle = ListPool<MeshRenderer>.Get(out var allRenderers);
+		using var batchRenderersHandle = ListPool<MeshRenderer>.Get(out var batchRenderers);
+		prefab.GetComponentsInChildren(true, allRenderers);
+		FindBatchRenderers(allRenderers, excludedRenderers, batchRenderers);
+		if (batchRenderers.Count == 0)
 		{
 			failureReason = excludedRenderers.Count != 0
 				? "every eligible renderer changes dynamically at runtime"
@@ -325,17 +376,22 @@ internal static class IndirectRendererPatches
 			return false;
 		}
 
-		var skippedRenderers = new HashSet<MeshRenderer>(excludedRenderers.Keys);
-		var instances = new List<IndirectInstance>(renderers.Count);
-		var definitions = new List<BatchDefinition>();
-		foreach (var batchRenderer in renderers)
+		using var skippedRenderersHandle = HashSetPool<MeshRenderer>.Get(out var skippedRenderers);
+		using var instancesHandle = ListPool<IndirectInstance>.Get(out var instances);
+		using var definitionsHandle = ListPool<BatchDefinition>.Get(out var definitions);
+		using var materialsHandle = ListPool<Material>.Get(out var materials);
+		foreach (var batchRenderer in batchRenderers)
 		{
-			var originalMaterials = batchRenderer.sharedMaterials;
-			ReplaceCompatibleMaterials(batchRenderer);
+			batchRenderer.GetSharedMaterials(materials);
+			var originalMaterials = ReplaceCompatibleMaterials(batchRenderer, materials);
 			definitions.Clear();
-			if (!TryCreateDefinitions(batchRenderer, definitions, out var rendererFailureReason))
+			if (!TryCreateDefinitions(batchRenderer, materials, definitions, out var rendererFailureReason))
 			{
-				batchRenderer.sharedMaterials = originalMaterials;
+				if (originalMaterials != null)
+				{
+					batchRenderer.sharedMaterials = originalMaterials;
+				}
+
 				skippedRenderers.Add(batchRenderer);
 				if (logSkippedRenderers)
 				{
@@ -370,10 +426,12 @@ internal static class IndirectRendererPatches
 		// under their LODGroup, which selects levels by the same distances.
 		LodRanges.Assign(prefab);
 
-		var toggledRenderers = new List<MeshRenderer>();
-		foreach (var childRenderer in prefab.GetComponentsInChildren<MeshRenderer>(true))
+		using var toggledRenderersHandle = ListPool<MeshRenderer>.Get(out var toggledRenderers);
+		foreach (var childRenderer in allRenderers)
 		{
-			if (childRenderer.enabled && !skippedRenderers.Contains(childRenderer))
+			if (childRenderer.enabled &&
+			    !excludedRenderers.ContainsKey(childRenderer) &&
+			    !skippedRenderers.Contains(childRenderer))
 			{
 				toggledRenderers.Add(childRenderer);
 			}
@@ -395,59 +453,83 @@ internal static class IndirectRendererPatches
 
 	private static bool TryCreateDefinitions(
 		MeshRenderer batchRenderer,
+		List<Material> materials,
 		List<BatchDefinition> definitions,
 		out string failureReason)
 	{
 		failureReason = null;
-		var rendererName = batchRenderer.name;
-		var meshFilter = batchRenderer.GetComponent<MeshFilter>();
-		if (!meshFilter)
+		if (!batchRenderer.TryGetComponent<MeshFilter>(out var meshFilter))
 		{
-			failureReason = $"renderer '{rendererName}' has no MeshFilter";
+			if (BuildFailureReasons)
+			{
+				failureReason = $"renderer '{batchRenderer.name}' has no MeshFilter";
+			}
+
 			return false;
 		}
 
 		var mesh = meshFilter.sharedMesh;
 		if (!mesh)
 		{
-			failureReason = $"renderer '{rendererName}' has no mesh";
+			if (BuildFailureReasons)
+			{
+				failureReason = $"renderer '{batchRenderer.name}' has no mesh";
+			}
+
 			return false;
 		}
 
 		if (mesh.subMeshCount == 0)
 		{
-			failureReason = $"renderer '{rendererName}' has a mesh with no submeshes";
+			if (BuildFailureReasons)
+			{
+				failureReason = $"renderer '{batchRenderer.name}' has a mesh with no submeshes";
+			}
+
 			return false;
 		}
 
-		var materials = batchRenderer.sharedMaterials;
-		if (materials.Length != mesh.subMeshCount)
+		if (materials.Count != mesh.subMeshCount)
 		{
-			failureReason = $"renderer '{rendererName}' has {materials.Length} materials but its mesh has " +
-				$"{mesh.subMeshCount} submeshes";
+			if (BuildFailureReasons)
+			{
+				failureReason = $"renderer '{batchRenderer.name}' has {materials.Count} materials but its mesh has " +
+					$"{mesh.subMeshCount} submeshes";
+			}
+
 			return false;
 		}
 
-		for (var materialIndex = 0; materialIndex < materials.Length; materialIndex += 1)
+		for (var materialIndex = 0; materialIndex < materials.Count; materialIndex += 1)
 		{
 			var material = materials[materialIndex];
 			if (!material)
 			{
-				failureReason = $"renderer '{rendererName}' has no material at index {materialIndex}";
+				if (BuildFailureReasons)
+				{
+					failureReason = $"renderer '{batchRenderer.name}' has no material at index {materialIndex}";
+				}
+
 				return false;
 			}
 
 			if (!PieceMaterialReplacer.IsCompatible(material))
 			{
-				failureReason = $"renderer '{rendererName}' uses an incompatible material " +
-					$"'{material.name}' ({(material.shader ? material.shader.name : "no shader")}) at index {materialIndex}";
+				if (BuildFailureReasons)
+				{
+					failureReason = $"renderer '{batchRenderer.name}' uses an incompatible material " +
+						$"'{material.name}' ({(material.shader ? material.shader.name : "no shader")}) at index {materialIndex}";
+				}
+
 				return false;
 			}
 		}
 
-		for (var subMeshIndex = 0; subMeshIndex < materials.Length; subMeshIndex += 1)
+		var castsShadows = batchRenderer.shadowCastingMode != ShadowCastingMode.Off;
+		for (var subMeshIndex = 0; subMeshIndex < materials.Count; subMeshIndex += 1)
 		{
-			var renderParams = new RenderParams(materials[subMeshIndex])
+			var material = materials[subMeshIndex];
+			var renderParams = new RenderParams(material)
 			{
 				shadowCastingMode = batchRenderer.shadowCastingMode, receiveShadows = batchRenderer.receiveShadows,
 				layer = batchRenderer.gameObject.layer, renderingLayerMask = batchRenderer.renderingLayerMask,
@@ -455,14 +537,24 @@ internal static class IndirectRendererPatches
 
 			definitions.Add(new BatchDefinition
 			{
-				Mesh = mesh, SubMeshIndex = subMeshIndex, HasShadowCasterPass
-					= batchRenderer.shadowCastingMode != ShadowCastingMode.Off &&
-					materials[subMeshIndex].FindPass("ShadowCaster") >= 0,
+				Mesh = mesh, SubMeshIndex = subMeshIndex,
+				HasShadowCasterPass = castsShadows && HasShadowCasterPass(material),
 				RenderParams = renderParams,
 			});
 		}
 
 		return true;
+	}
+
+	private static bool HasShadowCasterPass(Material material)
+	{
+		if (!HasShadowCasterPassByMaterial.TryGetValue(material, out var hasPass))
+		{
+			hasPass = material.FindPass("ShadowCaster") >= 0;
+			HasShadowCasterPassByMaterial.Add(material, hasPass);
+		}
+
+		return hasPass;
 	}
 
 	private static int GetOrCreateBatchId(in BatchDefinition definition)
@@ -487,22 +579,20 @@ internal static class IndirectRendererPatches
 	/// every LOD level. Registration then follows each object's activation.
 	/// Renderers vanilla keeps disabled (combined-mesh sources) are left out.
 	/// </summary>
-	private static List<MeshRenderer> FindBatchRenderers(
-		GameObject prefab,
-		IReadOnlyDictionary<MeshRenderer, string> excludedRenderers)
+	private static void FindBatchRenderers(
+		List<MeshRenderer> allRenderers,
+		IReadOnlyDictionary<MeshRenderer, string> excludedRenderers,
+		List<MeshRenderer> batchRenderers)
 	{
-		var renderers = new List<MeshRenderer>();
-		foreach (var renderer in prefab.GetComponentsInChildren<MeshRenderer>(true))
+		foreach (var renderer in allRenderers)
 		{
 			if (renderer.enabled &&
 			    !excludedRenderers.ContainsKey(renderer) &&
 			    !IsSupersededCombinedMesh(renderer))
 			{
-				renderers.Add(renderer);
+				batchRenderers.Add(renderer);
 			}
 		}
-
-		return renderers;
 	}
 
 	// Some prefabs carry both combined LODs without a LODGroup entry for the
