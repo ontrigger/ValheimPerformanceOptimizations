@@ -116,18 +116,36 @@ inline float ValheimAshlandsSnowFade(float3 worldPosition)
 	return 1.0 - saturate((length(offset) - edge) * 0.04);
 }
 
-inline float3 ValheimSnowGlint(float3 worldPosition, float3 worldNormal, float3 viewDirection)
+// Snow glints: a world-space cell grid that coarsens in 1.3x distance bands,
+// shifted by time and view so sparkles twinkle as the camera moves. Vanilla's
+// form, shared by Piece, StaticRock and Vegetation: viewDirection is the surface
+// shader's tangent-space viewDir.
+inline float ValheimSnowGlint(float3 worldPosition, float3 viewDirection)
 {
 	float3 view = normalize(viewDirection);
-	float distanceScale = max(0.1, floor(log2(distance(worldPosition, _WorldSpaceCameraPos) * 0.3 + 3.0)) * 0.1);
-	float cellSize = max(0.001, _SnowGlintSize * 15.0 * (0.12 / distanceScale));
-	float3 cell = floor(worldPosition / cellSize);
-	float3 offset = tex3Dlod(_SnowGlintOffsetNoise, float4(cell * distanceScale, 0)).xyz;
-	float3 local = frac(worldPosition / cellSize) + frac(offset * _SnowGlintNoiseAmount) * 0.5 - 0.75;
-	float radius = saturate((1.0 - dot(local, local) - _SnowGlintDensity) * 20.0);
-	float facing = saturate((dot(worldNormal, view) - 0.3) * 5.0);
-	float twinkle = 0.5 + 0.5 * sin(_Time.y * _SnowGlintTimeAmount + dot(cell, 1.0));
-	return radius * facing * twinkle * _SnowGlintStrength * 0.5;
+	float cameraDistance = distance(worldPosition, _WorldSpaceCameraPos);
+	float cellDensity = _SnowGlintDensity * 15.0;
+	float threshold = 1.0 - _SnowGlintDensity * _SnowGlintDensity * _SnowGlintSize * 0.2;
+	float band = pow(1.3, floor(log(cameraDistance / _ProjectionParams.z * 0.3 + 3.0) / log(1.3)));
+	float scale = band * 0.1 - 0.2;
+	float frequency = 0.12 / scale;
+	float cellFrequency = cellDensity * frequency;
+	float noiseFrequency = frequency * _SnowGlintNoiseDensity;
+	float3 viewOffset = scale * view;
+	float3 viewSign = sign(viewOffset);
+	viewOffset = fmod(abs(viewOffset), 1.0) * viewSign;
+	float timeOffset = abs(fmod(_SnowGlintTimeAmount * _Time.x, 1.0) - 0.5) * 0.2;
+	float3 cellPosition = cellFrequency * worldPosition + timeOffset;
+	cellPosition = _SnowGlintViewAmount * normalize(viewOffset) + cellPosition;
+	float3 cell = floor(cellPosition);
+	float3 local = cellPosition - cell;
+	float3 jitter = tex3Dlod(_SnowGlintOffsetNoise, float4(cell * (1.0 / cellFrequency) * noiseFrequency, 0.0)).xyz;
+	jitter = fmod(_SnowGlintNoiseAmount * jitter + 0.5, 1.0);
+	local = jitter * 0.5 + local - 0.75;
+	float distanceSquared = dot(local, local);
+	float radiusSquared = 1.0 - threshold;
+	float glint = distanceSquared < radiusSquared ? (1.0 - distanceSquared - threshold) / radiusSquared * 20.0 : 0.0;
+	return saturate(glint) * _SnowGlintStrength;
 }
 
 inline float3 ValheimTexelSnappedPosition(

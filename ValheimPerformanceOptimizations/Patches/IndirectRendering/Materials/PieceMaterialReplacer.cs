@@ -54,7 +54,13 @@ internal static class PieceMaterialReplacer
 		("_ADDRAIN_ON", "_AddRain"), ("_ADDSNOW_ON", "_AddSnow"),
 	};
 
-	private static readonly string[] StaticRockFeatureKeywords = { "_FRESNEL_ON", "_ADDSNOW_ON", "_ADDRAIN_ON", };
+	private const string StaticRockFresnelKeyword = "_FRESNEL_ON";
+
+	// Vanilla StaticRock declares these as MaterialToggle, which sets no keyword.
+	private static readonly (string Keyword, string Property)[] StaticRockFeatureToggles =
+	{
+		("_ADDSNOW_ON", "_AddSnow"), ("_ADDRAIN_ON", "_AddRain"),
+	};
 
 	private static readonly string[] CreatureFeatureKeywords = { "NOISEGLOW", };
 
@@ -164,9 +170,10 @@ internal static class PieceMaterialReplacer
 		}
 		else if (shader == PieceShaderBundle.StaticRockShader)
 		{
-			foreach (var keyword in StaticRockFeatureKeywords)
+			SetKeyword(replacement, StaticRockFresnelKeyword, source.IsKeywordEnabled(StaticRockFresnelKeyword));
+			foreach (var (keyword, property) in StaticRockFeatureToggles)
 			{
-				SetKeyword(replacement, keyword, source.IsKeywordEnabled(keyword));
+				SetKeyword(replacement, keyword, IsToggleOn(source, property));
 			}
 		}
 		else

@@ -120,6 +120,7 @@ Shader "VPO/Piece"
 			float3 vpoWearPosition;
 			float3 worldPos;
 			float3 worldNormal;
+			float3 viewDir;
 			#if defined(_VPO_TRIPLANAR_LOCAL)
 				// Scaled local position and normal.
 				float3 triplanarPosition;
@@ -175,8 +176,7 @@ Shader "VPO/Piece"
 			// Value noise tints per vertex, or per object from its origin.
 			float3 noisePosition = _VALUENOISEVERTEX_ON ? worldPosition : unity_ObjectToWorld._m03_m13_m23;
 			float valueNoise = ValheimHash21(noisePosition.xy + noisePosition.zz);
-			float4 vertexColor = vertex.color;
-			vertexColor.rgb *= 1.0 + _ValueNoise * (valueNoise - 0.5);
+			float4 vertexColor = float4((1.0 + _ValueNoise * (valueNoise - 0.5)).xxx, 1.0);
 
 			float4 color = _Color;
 			float3 emissionColor = _EmissionColor.rgb;
@@ -294,8 +294,7 @@ Shader "VPO/Piece"
 					[branch]
 					if (snow > 0.0)
 					{
-						baseColor += ValheimSnowGlint(
-							input.worldPos, geometricNormal, UnityWorldSpaceViewDir(input.worldPos)) * snowRegion * outdoor;
+						baseColor += ValheimSnowGlint(input.worldPos, input.viewDir) * snowRegion * outdoor * 0.5;
 					}
 				}
 

@@ -155,36 +155,6 @@ Shader "VPO/Vegetation"
 			output.objectPosition = unity_ObjectToWorld._m03_m13_m23;
 		}
 
-		// Snow glints: a world-space cell grid that coarsens in 1.3x distance bands,
-		// shifted by time and view so sparkles twinkle as the camera moves.
-		float VegetationSnowGlint(float3 worldPosition, float3 viewDirection)
-		{
-			float3 view = normalize(viewDirection);
-			float cameraDistance = distance(worldPosition, _WorldSpaceCameraPos);
-			float cellDensity = _SnowGlintDensity * 15.0;
-			float threshold = 1.0 - _SnowGlintDensity * _SnowGlintDensity * _SnowGlintSize * 0.2;
-			float band = pow(1.3, floor(log(cameraDistance / _ProjectionParams.z * 0.3 + 3.0) / log(1.3)));
-			float scale = band * 0.1 - 0.2;
-			float frequency = 0.12 / scale;
-			float cellFrequency = cellDensity * frequency;
-			float noiseFrequency = frequency * _SnowGlintNoiseDensity;
-			float3 viewOffset = scale * view;
-			float3 viewSign = sign(viewOffset);
-			viewOffset = fmod(abs(viewOffset), 1.0) * viewSign;
-			float timeOffset = abs(fmod(_SnowGlintTimeAmount * _Time.x, 1.0) - 0.5) * 0.2;
-			float3 cellPosition = cellFrequency * worldPosition + timeOffset;
-			cellPosition = _SnowGlintViewAmount * normalize(viewOffset) + cellPosition;
-			float3 cell = floor(cellPosition);
-			float3 local = cellPosition - cell;
-			float3 jitter = tex3Dlod(_SnowGlintOffsetNoise, float4(cell * (1.0 / cellFrequency) * noiseFrequency, 0.0)).xyz;
-			jitter = fmod(_SnowGlintNoiseAmount * jitter + 0.5, 1.0);
-			local = jitter * 0.5 + local - 0.75;
-			float distanceSquared = dot(local, local);
-			float radiusSquared = 1.0 - threshold;
-			float glint = distanceSquared < radiusSquared ? (1.0 - distanceSquared - threshold) / radiusSquared * 20.0 : 0.0;
-			return saturate(glint) * _SnowGlintStrength;
-		}
-
 		void surf(Input input, inout SurfaceOutputStandard output)
 		{
 			// Shadows keep the full plant; only the camera's own view is cleared.
@@ -252,7 +222,7 @@ Shader "VPO/Vegetation"
 			[branch]
 			if (sparkle > 0.0)
 			{
-				baseColor += sparkle * VegetationSnowGlint(input.worldPos, input.viewDir) * 0.5;
+				baseColor += sparkle * ValheimSnowGlint(input.worldPos, input.viewDir) * 0.5;
 			}
 
 			output.Normal = normal;

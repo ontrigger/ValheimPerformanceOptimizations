@@ -96,6 +96,7 @@ Shader "VPO/StaticRock"
 			float2 uv_MossTex;
 			float3 worldPos;
 			float3 worldNormal;
+			float3 viewDir;
 			INTERNAL_DATA
 		};
 
@@ -108,6 +109,18 @@ Shader "VPO/StaticRock"
 			float3 worldPosition = mul(unity_ObjectToWorld, vertex.vertex).xyz - VPOShadowShift();
 			float3 displacement = ValheimRipple(worldPosition, _RippleFreq, _RippleDistance);
 			vertex.vertex.xyz += mul((float3x3)unity_WorldToObject, displacement);
+
+			[branch]
+			if (_TriplanarMap != 0.0)
+			{
+				// Vanilla replaces the mesh tangent with the world X axis, or world Y
+				// where the normal faces mostly along X, both in object space.
+				float3 axisNormal = abs(normalize(mul((float3x3)unity_ObjectToWorld, vertex.normal)));
+				bool alongX = axisNormal.y < axisNormal.x && axisNormal.z < axisNormal.x;
+				bool alongY = axisNormal.x < axisNormal.y && axisNormal.z < axisNormal.y;
+				float3 tangent = !alongY && alongX ? unity_WorldToObject._m01_m11_m21 : unity_WorldToObject._m00_m10_m20;
+				vertex.tangent = float4(normalize(tangent), 1.0);
+			}
 		}
 
 		void surf(Input input, inout SurfaceOutputStandard output)
@@ -138,11 +151,12 @@ Shader "VPO/StaticRock"
 				// Vanilla blends the packed texels and unpacks them as a tangent-space normal.
 				packedNormal = ValheimPieceTriplanarSample(_BumpMap, uvX, uvY, uvZ, blend);
 			}
-			float3 normal = UnpackScaleNormal(packedNormal, _BumpScale);
+			float3 normal = UnpackNormal(packedNormal);
 			// Moss and snow pull the normal halfway towards the surface normal.
 			float3 flatNormal = lerp(normal, float3(0, 0, 1), 0.5);
-			// Moss and snow coverage follow the bumped normal, before either flattens it.
-			float bumpedUp = WorldNormalVector(input, normal).y;
+			float3 bumpedNormal = WorldNormalVector(input, normal);
+			float bumpedUp = bumpedNormal.y;
+			float fresnelScale = 1.0;
 
 			float3 baseColor = albedo.rgb * _Color.rgb;
 			float metallic = metal.r * metal.a * _Metallic;
@@ -178,10 +192,11 @@ Shader "VPO/StaticRock"
 			{
 				float snow = ValheimSnowBiomeMask(input.worldPos) * smoothstep(0.55, 0.7, bumpedUp);
 				baseColor = lerp(baseColor, 0.5, snow)
-					+ ValheimSnowGlint(input.worldPos, geometricNormal, viewDirection) * snow;
+					+ ValheimSnowGlint(input.worldPos, input.viewDir) * snow * 0.5;
 				smoothness = lerp(smoothness, 0.5, snow);
 				metallic *= 1.0 - snow;
 				normal = lerp(normal, flatNormal, snow);
+				fresnelScale = 1.0 - snow;
 			}
 
 			output.Normal = normal;
@@ -191,7 +206,8 @@ Shader "VPO/StaticRock"
 			output.Emission += emissive.rgb * emissive.a * _EmissionColor.rgb;
 			if (_FRESNEL_ON)
 			{
-				output.Emission += _FresnelColor.rgb * pow(1.0 - saturate(dot(viewDirection, geometricNormal)), _FresnelPower);
+				float facing = min(abs(dot(bumpedNormal, viewDirection)), 1.0);
+				output.Emission += _FresnelColor.rgb * pow(1.0 - facing, _FresnelPower) * fresnelScale;
 			}
 			output.Alpha = 1.0;
 		}
