@@ -170,6 +170,13 @@ internal static class PieceMaterialReplacer
 		}
 		else if (shader == PieceShaderBundle.StaticRockShader)
 		{
+			// Vanilla's non-instanced StaticRock variant ignores _BumpScale; only
+			// its instanced one applies it. We always draw instanced.
+			if (!source.enableInstancing)
+			{
+				replacement.SetFloat("_BumpScale", 1f);
+			}
+
 			SetKeyword(replacement, StaticRockFresnelKeyword, source.IsKeywordEnabled(StaticRockFresnelKeyword));
 			foreach (var (keyword, property) in StaticRockFeatureToggles)
 			{

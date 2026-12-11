@@ -151,7 +151,7 @@ Shader "VPO/StaticRock"
 				// Vanilla blends the packed texels and unpacks them as a tangent-space normal.
 				packedNormal = ValheimPieceTriplanarSample(_BumpMap, uvX, uvY, uvZ, blend);
 			}
-			float3 normal = UnpackNormal(packedNormal);
+			float3 normal = UnpackScaleNormal(packedNormal, _BumpScale);
 			// Moss and snow pull the normal halfway towards the surface normal.
 			float3 flatNormal = lerp(normal, float3(0, 0, 1), 0.5);
 			float3 bumpedNormal = WorldNormalVector(input, normal);
