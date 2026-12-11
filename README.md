@@ -11,10 +11,7 @@ VPO does not disable, throttle or change vanilla gameplay. You can install it on
 Version 2.0 adds a new way of rendering that takes work off the CPU:
 
 * Much less CPU time spent preparing each frame, especially around thousands of building pieces
-* Objects off screen cost the CPU almost nothing, because the GPU skips them on its own
-
-If the CPU is what limits your FPS, this can raise it. If the GPU is the limit, or you are in one of the cases
-below, it may not.
+* Objects behind walls are not rendered thanks to a 2-pass occlusion culling algorithm
 
 It draws:
 
@@ -27,12 +24,37 @@ Everything else including modded content is drawn vanilla
 
 Press **F8** in game to switch the indirect renderer on and off. This lets you compare it against vanilla right where you are standing.
 
+If the CPU is what limits your FPS, this can raise it. If the GPU is the limit, or you are in one of the cases
+below, it may not.
+
+## Other optimizations
+
+* Rewritten world object streaming for less overhead when moving through the world
+* Burst-accelerated water and terrain generation
+* Threaded terrain collision baking - almost entirely eliminated stuttering when loading new terrain
+* Structural integrity caching - better performance in large bases
+* Audiosource culling for distant looping sounds
+* Culled light flicker updates for off-screen lights
+* Time-sliced reflection probes
+* Particle culling / GPU instancing improvements
+* Faster server ownership handoff scans
+* Optional physics step cap for denser bases
+
+The full list of changes is in `CHANGELOG.md`.
+
+## Installation
+
+1. Unzip the VPO download.
+2. Copy the `BepInEx` folder from the zip into your Valheim folder.
+3. Copy the `valheim_Data` folder from the zip into your Valheim folder.
+4. Start the game.
+
 ## Limitations
 
 **The indirect renderer is not always faster than vanilla.** Some scenes can run slower:
 
-* **Dense forests** may see no gain, because the indirect renderer skips sorting objects front to back to keep the number of draw calls low.
-* **Bases with many shadow-casting lights** get slower the more of those lights are active.
+* **Dense forests** may see no gain as VPO has a fixed cost that matches vanilla up until about 11k visible instances
+* **Bases with many shadow-casting lights** beyond the vanilla limit get slower the more of those lights are active.
 
 Press **F8** to switch to vanilla rendering at any time if your FPS drops.
 
@@ -75,28 +97,6 @@ drawing many pixels that later get covered by trees in front of them.
 
 In a dense forest, trees hide each other a lot, so this wasted work adds up and can eat the CPU savings.
 
-## Other optimizations
-
-* Rewritten world object streaming for less overhead when moving through the world
-* Burst-accelerated water and terrain generation
-* Threaded terrain collision baking - almost entirely eliminated stuttering when loading new terrain
-* Structural integrity caching - better performance in large bases
-* Audiosource culling for distant looping sounds
-* Culled light flicker updates for off-screen lights
-* Time-sliced reflection probes
-* Particle culling / GPU instancing improvements
-* Faster server ownership handoff scans
-* Optional physics step cap for denser bases
-
-The full list of changes is in `CHANGELOG.md`.
-
-## Installation
-
-1. Unzip the VPO download.
-2. Copy the `BepInEx` folder from the zip into your Valheim folder.
-3. Copy the `valheim_Data` folder from the zip into your Valheim folder.
-4. Start the game.
-
 ## Configuration
 
 The config is stored in `BepInEx/config/dev.ontrigger.vpo.cfg`. It is created the first time you start the game.
@@ -117,6 +117,20 @@ Most optimizations do not change gameplay, but some of them may cause compatibil
 
   Skips objects that are smaller on screen than this percentage of the screen size. Higher values draw fewer
   tiny, far away objects. Set to 0 to draw everything.
+
+* **Occlusion culling** (default: on)
+
+  Skips objects hidden behind visible geometry, like objects behind walls. Can be changed in game.
+
+* **Opaque alpha materials**
+
+  Comma-separated material names whose albedo has an alpha channel that never falls below the cutoff. They are
+  drawn without the alpha test, which also lets their shadows use multi-draw. Takes effect after a restart.
+
+* **Location registration budget (ms)** (default: 2, range 0.1–1000)
+
+  How much time per frame is spent converting vanilla objects into indirect renderer objects. Higher values
+  finish loading locations sooner but can cause frame spikes.
 
 ### General
 

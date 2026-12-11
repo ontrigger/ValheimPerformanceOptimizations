@@ -1,3 +1,14 @@
+# Changes in 2.5.0
+
+* Added 2-pass occlusion culling to the indirect renderer: objects behind walls and other geometry are no longer drawn (new "Occlusion culling" option)
+* Improved GPU frustum culling performance
+* Fixed snow glint and rocks, and brought more shaders in line with vanilla visuals
+* Prefab registration is now time-sliced and allocates less at runtime
+
+# Changes in 2.4.1
+
+* Forgot to include a file in a previous release
+
 # Changes in 2.4.0
 
 * Made VPO visuals more in line with vanilla
