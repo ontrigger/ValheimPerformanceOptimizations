@@ -2,6 +2,10 @@
 #define MAX_DISPATCH_GROUPS_X 65535
 // Set on BatchData.visibleCapacityAndFlags for batches that cast shadows.
 #define SHADOW_CASTER_BATCH_FLAG 0x80000000u
+// Set on BatchData.visibleCapacityAndFlags for batches the camera's occlusion
+// culling may hide: those drawn before the overlay queue, which depth test.
+#define OCCLUDABLE_BATCH_FLAG 0x40000000u
+#define VISIBLE_CAPACITY_MASK 0x3FFFFFFFu
 
 struct VPOIndirectInstanceData
 {

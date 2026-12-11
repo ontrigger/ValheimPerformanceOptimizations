@@ -58,7 +58,7 @@ internal sealed class MultiDrawCasterSet
 
 	// Group indices by their caster material's render queue, as of the last
 	// TryUpload, so opaque casters fill depth before alpha-tested ones draw.
-	internal IReadOnlyList<int> DrawOrder => drawOrder;
+	internal List<int> DrawOrder => drawOrder;
 
 	// The batches of every group, from the last TryUpload.
 	internal int BatchCount { get; private set; }

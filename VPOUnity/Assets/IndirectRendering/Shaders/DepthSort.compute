@@ -121,7 +121,7 @@ void DepthSortCameraView(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_Gr
 	}
 
 	BatchData batch = _BatchData[batchIndex];
-	uint capacity = batch.visibleCapacityAndFlags & ~SHADOW_CASTER_BATCH_FLAG;
+	uint capacity = batch.visibleCapacityAndFlags & VISIBLE_CAPACITY_MASK;
 	// FXC can't prove a count read from a UAV uniform, so the group never
 	// returns on it: a range under 2 sorts as empty, passing the barriers.
 	uint count = min(_IndirectArguments[batchIndex * 5 + 1], capacity);
@@ -142,7 +142,7 @@ void DepthSortShadowCascades(uint3 groupId : SV_GroupID, uint3 groupThreadId : S
 	}
 
 	BatchData batch = _BatchData[batchIndex];
-	uint capacity = batch.visibleCapacityAndFlags & ~SHADOW_CASTER_BATCH_FLAG;
+	uint capacity = batch.visibleCapacityAndFlags & VISIBLE_CAPACITY_MASK;
 	uint viewIndex = 1 + cascadeIndex;
 	// Under 2 sorts as empty; see DepthSortCameraView.
 	uint count = min(_IndirectArguments[(viewIndex * _BatchCount + batchIndex) * 5 + 1], capacity);

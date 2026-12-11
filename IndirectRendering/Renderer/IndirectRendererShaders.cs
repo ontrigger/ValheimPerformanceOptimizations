@@ -9,6 +9,7 @@ public sealed class IndirectRendererShaders
 	private const string EmbeddedBundleName = "indirect_renderer";
 	private const string FrustumCullShaderName = "PieceFrustumCull";
 	private const string DepthSortShaderName = "DepthSort";
+	private const string DepthPyramidShaderName = "DepthPyramid";
 	private const string ShadowCascadeCaptureShaderName = "Hidden/VPO/ShadowCascadeCapture";
 
 	// An asset bundle can only be loaded once, so every renderer shares these.
@@ -19,7 +20,8 @@ public sealed class IndirectRendererShaders
 		return new IndirectRendererShaders(
 			bundle.LoadAllAssets<ComputeShader>().Single(shader => shader.name == FrustumCullShaderName),
 			bundle.LoadAllAssets<ComputeShader>().Single(shader => shader.name == DepthSortShaderName),
-			bundle.LoadAllAssets<Shader>().Single(shader => shader.name == ShadowCascadeCaptureShaderName));
+			bundle.LoadAllAssets<Shader>().Single(shader => shader.name == ShadowCascadeCaptureShaderName),
+			bundle.LoadAllAssets<ComputeShader>().Single(shader => shader.name == DepthPyramidShaderName));
 	}
 
 	internal static IndirectRendererShaders LoadEmbedded()
@@ -38,11 +40,17 @@ public sealed class IndirectRendererShaders
 		return _embedded;
 	}
 
-	public IndirectRendererShaders(ComputeShader frustumCullShader, ComputeShader depthSortShader, Shader shadowCascadeCaptureShader)
+	public IndirectRendererShaders(
+		ComputeShader frustumCullShader,
+		ComputeShader depthSortShader,
+		Shader shadowCascadeCaptureShader,
+		ComputeShader depthPyramidShader)
 	{
 		FrustumCullShader = frustumCullShader;
 		DepthSortShader = depthSortShader;
 		ShadowCascadeCaptureShader = shadowCascadeCaptureShader;
+		DepthPyramidShader = depthPyramidShader;
+		BuildDepthPyramidKernel = depthPyramidShader.FindKernel("BuildDepthPyramid");
 		ShadowFrustumCullKernel = frustumCullShader.FindKernel("ShadowFrustumCull");
 		ClearShadowReceiverMapKernel = frustumCullShader.FindKernel("ClearShadowReceiverMap");
 		BuildShadowDepthTilesKernel = frustumCullShader.FindKernel("BuildShadowDepthTiles");
@@ -67,6 +75,8 @@ public sealed class IndirectRendererShaders
 	internal ComputeShader FrustumCullShader { get; }
 	internal ComputeShader DepthSortShader { get; }
 	internal Shader ShadowCascadeCaptureShader { get; }
+	internal ComputeShader DepthPyramidShader { get; }
+	internal int BuildDepthPyramidKernel { get; }
 	internal int ShadowFrustumCullKernel { get; }
 	internal int ClearShadowReceiverMapKernel { get; }
 	internal int BuildShadowDepthTilesKernel { get; }

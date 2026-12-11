@@ -12,6 +12,7 @@
 #pragma use_dxc vulkan
 
 #include "VPOCullShared.cginc"
+#include "VPODepthPyramid.cginc"
 
 #define MAX_DIRECTIONAL_CASCADES 4
 // Set on ViewData.flags for views that only draw shadow casters.
@@ -19,6 +20,9 @@
 // Set on the camera's view, which also skips instances below
 // _MinimumScreenPercentage of the screen.
 #define VIEW_SCREEN_SIZE_FLAG 4u
+// The camera's view when occlusion culling runs: instances hidden in the
+// occluder depth pyramid are left out; see IndirectRenderer.Occlusion.
+#define VIEW_OCCLUSION_FLAG 8u
 #define SHADOW_RECEIVER_MAP_RESOLUTION 128
 #define SHADOW_RECEIVER_MAP_LEVEL_COUNT 8
 #define SHADOW_RECEIVER_MAP_CASCADE_STRIDE 21845
@@ -92,6 +96,8 @@ struct ViewData
 };
 
 StructuredBuffer<ViewData> _Views;
+// ViewCull tests _ViewCount views from _FirstView.
+uint _FirstView;
 uint _ViewCount;
 
 float4x4 _ViewProjectionMatrix;
@@ -205,6 +211,96 @@ bool IsLargeEnoughUsingProjectedBounds(float3 center, float3 extents)
 	}
 
 	return largeEnough;
+}
+
+// Occlusion culling, in the camera's depth pyramid: see VPODepthPyramid.cginc.
+StructuredBuffer<float> _DepthPyramid;
+// The view-projection the pyramid's depth was rendered with, with the
+// unflipped GPU projection: render texture rows run bottom to top.
+float4x4 _OcclusionViewProjection;
+
+// The nearest depth of an object's local bounds pulled toward the camera by
+// 1/256 of its distance, as Unity's GPU occlusion test does, so surfaces flush
+// against an occluder, like pieces on a wall, are not hidden by it. Reversed Z
+// depth is close to near / w, so it scales by 256 / 255.
+#define OCCLUSION_DEPTH_SLACK (256.0 / 255.0)
+
+// True when the object's bounds, an oriented box, are behind the farthest
+// depth over their screen rectangle, read from the pyramid level where the
+// rectangle spans at most 4x4 texels. The rectangle and the nearest depth come
+// from the box's 8 projected corners, which for a rotated object are tighter
+// than its world-aligned box. Boxes that reach the near plane are never hidden.
+bool IsOccludedInDepthPyramid(float3x4 objectToWorld, float3 localCenter, float3 localExtents)
+{
+	float4x4 viewProjection = _OcclusionViewProjection;
+	float4 clipCenter = mul(viewProjection, float4(mul(objectToWorld, float4(localCenter, 1.0)), 1.0));
+	float4 clipAxisX = mul(viewProjection, float4(objectToWorld._m00_m10_m20 * localExtents.x, 0.0));
+	float4 clipAxisY = mul(viewProjection, float4(objectToWorld._m01_m11_m21 * localExtents.y, 0.0));
+	float4 clipAxisZ = mul(viewProjection, float4(objectToWorld._m02_m12_m22 * localExtents.z, 0.0));
+	if (!IsFinite(clipCenter) || !IsFinite(clipAxisX) || !IsFinite(clipAxisY) || !IsFinite(clipAxisZ))
+	{
+		return false;
+	}
+
+	float2 minimumNdc = 1e30;
+	float2 maximumNdc = -1e30;
+	float nearestDepth = 0.0;
+	[unroll]
+	for (uint corner = 0; corner < 8; corner += 1)
+	{
+		float3 signs = float3(
+			(corner & 1) != 0 ? 1.0 : -1.0,
+			(corner & 2) != 0 ? 1.0 : -1.0,
+			(corner & 4) != 0 ? 1.0 : -1.0);
+		float4 clip = clipCenter + signs.x * clipAxisX + signs.y * clipAxisY + signs.z * clipAxisZ;
+		if (!(clip.w > 1e-4))
+		{
+			return false;
+		}
+
+		float3 ndc = clip.xyz / clip.w;
+		minimumNdc = min(minimumNdc, ndc.xy);
+		maximumNdc = max(maximumNdc, ndc.xy);
+		// Reversed Z: the box's nearest depth is its largest.
+		nearestDepth = max(nearestDepth, ndc.z);
+	}
+
+	float2 screenSize = _DepthPyramidSize.xy;
+	float2 minimumUv = saturate(minimumNdc * 0.5 + 0.5);
+	float2 maximumUv = saturate(maximumNdc * 0.5 + 0.5);
+	uint2 minimumPixel = (uint2)min(minimumUv * screenSize, screenSize - 1.0);
+	uint2 maximumPixel = (uint2)min(maximumUv * screenSize, screenSize - 1.0);
+
+	// Texel size 2^(level + 1) pixels; a span under three texels covers at
+	// most four. The estimate is at most one level short.
+	uint levelCount = (uint)_DepthPyramidSize.z;
+	uint2 span = maximumPixel - minimumPixel;
+	uint level = max(firstbithigh(max(max(span.x, span.y), 1u)), 2u) - 2u;
+	[loop]
+	while (level + 1 < levelCount &&
+		any((maximumPixel >> (level + 1)) - (minimumPixel >> (level + 1)) > 3u))
+	{
+		level += 1;
+	}
+
+	level = min(level, levelCount - 1);
+	float4 info = _DepthPyramidLevels[level];
+	uint levelStart = (uint)info.x;
+	uint levelWidth = (uint)info.y;
+	uint2 minimumTexel = minimumPixel >> (level + 1);
+	uint2 maximumTexel = maximumPixel >> (level + 1);
+	float farthestDepth = DEPTH_PYRAMID_NEUTRAL;
+	[loop]
+	for (uint y = minimumTexel.y; y <= maximumTexel.y; y += 1)
+	{
+		[loop]
+		for (uint x = minimumTexel.x; x <= maximumTexel.x; x += 1)
+		{
+			farthestDepth = min(farthestDepth, _DepthPyramid[levelStart + y * levelWidth + x]);
+		}
+	}
+
+	return nearestDepth * OCCLUSION_DEPTH_SLACK < farthestDepth;
 }
 
 uint EncodeOrderableFloat(float value)
@@ -971,7 +1067,7 @@ void ShadowFrustumCull(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_Grou
 	{
 		BatchData batch = _BatchData[batchIndex];
 		float4x4 objectToWorld = _InputInstances[instanceIndex].objectToWorld;
-		visibleCapacity = batch.visibleCapacityAndFlags & ~SHADOW_CASTER_BATCH_FLAG;
+		visibleCapacity = batch.visibleCapacityAndFlags & VISIBLE_CAPACITY_MASK;
 		visibleOffset = batch.visibleOffset;
 		worldCenter = mul((float3x4)objectToWorld, float4(batch.localBoundsCenter, 1.0));
 		worldExtents = mul(abs((float3x3)objectToWorld), batch.localBoundsExtents);
@@ -1122,7 +1218,7 @@ void PrepareMultiDrawArguments(uint3 groupId : SV_GroupID, uint3 groupThreadId :
 	}
 }
 
-// One thread per instance slot, tested against every view in _Views. Each
+// One thread per instance slot, tested against _ViewCount views in _Views. Each
 // view's draws and visible ranges use the shared layout at its view index.
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void ViewCull(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
@@ -1142,31 +1238,39 @@ void ViewCull(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID
 	uint entry = BeginVisibleGroup(groupThreadId.x, active, batchIndex, isOwner);
 
 	bool castsShadows = false;
+	bool occludable = false;
 	uint layerMask = 0;
 	uint visibleCapacity = 0;
 	uint visibleOffset = 0;
 	float4 lodRange = 0.0;
 	float3 worldCenter = 0.0;
 	float3 worldExtents = 0.0;
+	// For the occlusion test, which bounds the oriented box.
+	float3x4 objectToWorld = 0.0;
+	float3 localCenter = 0.0;
+	float3 localExtents = 0.0;
 	if (active)
 	{
 		BatchData batch = _BatchData[batchIndex];
-		float4x4 objectToWorld = _InputInstances[instanceIndex].objectToWorld;
+		float4x4 instanceMatrix = _InputInstances[instanceIndex].objectToWorld;
+		objectToWorld = (float3x4)instanceMatrix;
+		localCenter = batch.localBoundsCenter;
+		localExtents = batch.localBoundsExtents;
 		castsShadows = (batch.visibleCapacityAndFlags & SHADOW_CASTER_BATCH_FLAG) != 0;
+		occludable = (batch.visibleCapacityAndFlags & OCCLUDABLE_BATCH_FLAG) != 0;
 		layerMask = batch.layerMask;
-		visibleCapacity = batch.visibleCapacityAndFlags & ~SHADOW_CASTER_BATCH_FLAG;
+		visibleCapacity = batch.visibleCapacityAndFlags & VISIBLE_CAPACITY_MASK;
 		visibleOffset = batch.visibleOffset;
-		lodRange = objectToWorld[3];
-		worldCenter = mul((float3x4)objectToWorld, float4(batch.localBoundsCenter, 1.0));
-		worldExtents = mul(abs((float3x3)objectToWorld), batch.localBoundsExtents);
+		lodRange = instanceMatrix[3];
+		worldCenter = mul(objectToWorld, float4(localCenter, 1.0));
+		worldExtents = mul(abs((float3x3)objectToWorld), localExtents);
 	}
-
 
 	// The loop runs every slot so the barriers stay in uniform flow control.
 	[loop]
 	for (uint viewSlot = 0; viewSlot < _ViewCount; viewSlot += 1)
 	{
-		ViewData view = _Views[viewSlot];
+		ViewData view = _Views[_FirstView + viewSlot];
 		bool visible = active && (layerMask & view.cullingMask) != 0 &&
 			((view.flags & VIEW_SHADOW_CASTERS_ONLY_FLAG) == 0 || castsShadows);
 		if (visible && view.sphere.w > 0.0)
@@ -1185,6 +1289,11 @@ void ViewCull(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID
 		if (visible && (view.flags & VIEW_SCREEN_SIZE_FLAG) != 0)
 		{
 			visible = IsLargeEnoughUsingProjectedBounds(worldCenter, worldExtents);
+		}
+
+		if (visible && occludable && (view.flags & VIEW_OCCLUSION_FLAG) != 0)
+		{
+			visible = !IsOccludedInDepthPyramid(objectToWorld, localCenter, localExtents);
 		}
 
 		uint drawIndex = view.viewIndex * _BatchCount + batchIndex;

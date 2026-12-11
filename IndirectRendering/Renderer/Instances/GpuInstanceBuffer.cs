@@ -11,6 +11,9 @@ internal sealed class GpuInstanceBuffer
 	internal const int MinimumCapacity = 256;
 	// Marks a scatter that only writes the override index of its slot.
 	private const uint OverrideOnlyScatterFlag = 0x80000000u;
+	// Pending writes past this are scattered at once, so a load burst reuses
+	// the arrays instead of doubling them (128 B a write) for good.
+	private const int MaxScatterCount = 4096;
 
 	private static readonly int ScatterSlotsId = Shader.PropertyToID("_ScatterSlots");
 	private static readonly int ScatterInstancesId = Shader.PropertyToID("_ScatterInstances");
@@ -25,6 +28,10 @@ internal sealed class GpuInstanceBuffer
 	private IndirectInstanceData[] scatterInstances = new IndirectInstanceData[64];
 	private int[] scatterIndices = new int[MinimumCapacity];
 	private int scatterCount;
+	// One past the highest slot with a pending write.
+	private int scatterSlotCount;
+	
+	private GraphicsBuffer replacedBuffer;
 	private GraphicsBuffer scatterSlotsBuffer;
 	private GraphicsBuffer scatterInstancesBuffer;
 	private GraphicsBuffer buffer;
@@ -69,7 +76,12 @@ internal sealed class GpuInstanceBuffer
 		var index = scatterIndices[slot] - 1;
 		if (index < 0)
 		{
-			if (scatterCount == scatterSlots.Length)
+			if (scatterCount == MaxScatterCount)
+			{
+				EnsureBuffer(scatterSlotCount, replacedBuffer == null);
+				Scatter();
+			}
+			else if (scatterCount == scatterSlots.Length)
 			{
 				Array.Resize(ref scatterSlots, scatterCount * 2);
 				Array.Resize(ref scatterInstances, scatterCount * 2);
@@ -78,6 +90,7 @@ internal sealed class GpuInstanceBuffer
 			index = scatterCount;
 			scatterCount += 1;
 			scatterIndices[slot] = index + 1;
+			scatterSlotCount = Math.Max(scatterSlotCount, slot + 1);
 		}
 
 		scatterSlots[index] = (uint)slot | (overrideOnly ? OverrideOnlyScatterFlag : 0u);
@@ -89,8 +102,16 @@ internal sealed class GpuInstanceBuffer
 	/// </summary>
 	internal bool Flush(int slotCount)
 	{
-		var replaced = EnsureBuffer(slotCount);
-		if (scatterCount == 0) { return replaced; }
+		var replaced = replacedBuffer != null;
+		GraphicsBufferX.Release(ref replacedBuffer);
+		replaced |= EnsureBuffer(slotCount, false);
+		Scatter();
+		return replaced;
+	}
+
+	private void Scatter()
+	{
+		if (scatterCount == 0) { return; }
 
 		Profiler.BeginSample("ScatterInstances");
 		if (scatterSlotsBuffer == null || scatterSlotsBuffer.count < scatterCount)
@@ -122,11 +143,11 @@ internal sealed class GpuInstanceBuffer
 		}
 
 		scatterCount = 0;
+		scatterSlotCount = 0;
 		Profiler.EndSample();
-		return replaced;
 	}
 
-	private bool EnsureBuffer(int slotCount)
+	private bool EnsureBuffer(int slotCount, bool keepReplaced)
 	{
 		var count = Math.Max(slotCount, MinimumCapacity);
 		if (buffer != null && buffer.count >= count)
@@ -146,7 +167,14 @@ internal sealed class GpuInstanceBuffer
 			computeShader.SetBuffer(kernel, ScatterOutputInstancesId, grown);
 			computeShader.SetInt(ScatterCountId, buffer.count);
 			Dispatch(kernel, buffer.count, shaders.CopyInstancesGroupSize);
-			buffer.Release();
+			if (keepReplaced)
+			{
+				replacedBuffer = buffer;
+			}
+			else
+			{
+				buffer.Release();
+			}
 		}
 
 		buffer = grown;
@@ -165,6 +193,8 @@ internal sealed class GpuInstanceBuffer
 	{
 		Array.Clear(scatterIndices, 0, scatterIndices.Length);
 		scatterCount = 0;
+		scatterSlotCount = 0;
+		GraphicsBufferX.Release(ref replacedBuffer);
 		GraphicsBufferX.Release(ref buffer);
 		GraphicsBufferX.Release(ref scatterSlotsBuffer);
 		GraphicsBufferX.Release(ref scatterInstancesBuffer);

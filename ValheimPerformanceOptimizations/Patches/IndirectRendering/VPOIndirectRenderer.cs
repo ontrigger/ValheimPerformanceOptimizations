@@ -32,6 +32,7 @@ internal sealed class VPOIndirectRenderer : MonoBehaviour
 				MinimumScreenFraction = IndirectRendererPatches.MinimumScreenPercentage.Value * 0.01f,
 				MultiDrawCasterResolver = MultiDrawCasters.TryGetCaster,
 			});
+		indirectRenderer.SetOcclusionCullingEnabled(IndirectRendererPatches.OcclusionCulling.Value);
 		Renderer = indirectRenderer;
 	}
 

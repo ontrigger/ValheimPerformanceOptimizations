@@ -9,6 +9,7 @@
     "com.unity.multiplayer.center": "1.0.0",
     "com.unity.pipeline": "0.7.0-exp.1",
     "com.unity.timeline": "1.8.13",
+    "com.unity.toolchain.win-x86_64-linux-x86_64": "2.0.11",
     "com.unity.ugui": "2.0.0",
     "com.unity.visualscripting": "1.9.12",
     "com.unity.modules.accessibility": "1.0.0",

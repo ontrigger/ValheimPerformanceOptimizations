@@ -10,8 +10,8 @@ namespace IndirectRendering;
 public sealed partial class IndirectRenderer : IDisposable
 {
 	internal const int MaxDirectionalCascades = 4;
-	// View 0 is the camera; views 1-4 are the directional shadow cascades. The
-	// views queued or tracked this frame follow, see CollectViews.
+	// View 0 is the camera and views 1-4 are the directional shadow cascades.
+	// The views queued or tracked this frame follow, see CollectViews.
 	private const int FixedViewCount = 1 + MaxDirectionalCascades;
 
 	private static readonly int BatchDataId = Shader.PropertyToID("_BatchData");
@@ -91,6 +91,7 @@ public sealed partial class IndirectRenderer : IDisposable
 		if (enabled) { return; }
 
 		DetachShadowCommandBuffers();
+		DetachOcclusionCommandBuffer();
 		layoutDirty = true;
 		RunQueuedViews(false);
 	}
@@ -161,15 +162,22 @@ public sealed partial class IndirectRenderer : IDisposable
 		UpdateShadowReceiverResources(camera, directionalLight, hasShadowWork);
 		Profiler.EndSample();
 
+		Profiler.BeginSample("OcclusionSetup");
+		UpdateOcclusion(camera, instanceCount);
+		Profiler.EndSample();
 		if (instanceCount != 0)
 		{
 			Profiler.BeginSample("ViewCulling");
 			Profiler.BeginSample("DispatchViewCull");
-			DispatchViewCull(viewProjectionMatrix, instanceCount);
+			DispatchViewCull(camera, viewProjectionMatrix, instanceCount);
 			Profiler.EndSample();
-			Profiler.BeginSample("DepthSortCameraView");
-			DispatchDepthSortCameraView(camera);
-			Profiler.EndSample();
+			if (!occlusionActive)
+			{
+				Profiler.BeginSample("DepthSortCameraView");
+				DepthSortCameraView(null, camera);
+				Profiler.EndSample();
+			}
+
 			Profiler.BeginSample("PrepareLocalMultiDraws");
 			PrepareLocalMultiDraws();
 			Profiler.EndSample();
@@ -180,6 +188,7 @@ public sealed partial class IndirectRenderer : IDisposable
 			Profiler.EndSample();
 
 			SubmitCameraDraws(camera);
+			RecordOcclusionCommandBuffer(camera, viewProjectionMatrix, instanceCount);
 			Profiler.BeginSample("ValidateVisibleRanges");
 			ValidateVisibleRangesPeriodically();
 			Profiler.EndSample();
@@ -244,6 +253,7 @@ public sealed partial class IndirectRenderer : IDisposable
 		if (!Enabled) { return; }
 
 		DetachShadowCommandBuffers();
+		DetachOcclusionCommandBuffer();
 		RunQueuedViews(false);
 	}
 
@@ -257,6 +267,7 @@ public sealed partial class IndirectRenderer : IDisposable
 	{
 		InvalidateDirectionalShadowRecording();
 		InvalidateLocalShadowRecordings();
+		occluderParamsStale = true;
 	}
 
 	private void InvalidateDirectionalShadowRecording()
@@ -293,6 +304,7 @@ public sealed partial class IndirectRenderer : IDisposable
 		GraphicsBufferX.Release(ref shadowCascadeSpheresBuffer);
 		GraphicsBufferX.Release(ref emptyShadowArgumentsBuffer);
 		ReleaseMultiDrawShadows();
+		ReleaseOcclusionResources();
 		if (shadowCascadeCaptureMaterial)
 		{
 			UnityEngine.Object.Destroy(shadowCascadeCaptureMaterial);
@@ -424,6 +436,7 @@ public sealed partial class IndirectRenderer : IDisposable
 		ResetScene();
 		DisposeBatchCulling();
 		DisposeShadowCommandBuffers();
+		DisposeOcclusion();
 		transformTracker.Dispose();
 		overrideStore.Dispose();
 		if (Current == this)

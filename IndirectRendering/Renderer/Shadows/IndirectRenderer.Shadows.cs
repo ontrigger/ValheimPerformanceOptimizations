@@ -142,7 +142,7 @@ public sealed partial class IndirectRenderer
 				RecordShadowCull(commandBuffer);
 				if (multiDrawActive)
 				{
-					RecordCascadeMultiDrawPrepare(commandBuffer);
+					RecordMultiDrawPrepare(commandBuffer, 1, shadowCascadeCount);
 				}
 			}
 
@@ -165,7 +165,7 @@ public sealed partial class IndirectRenderer
 	private void RecordShadowCull(CommandBuffer commandBuffer)
 	{
 		var batchCount = runtimeBatches.Count;
-		RecordClearInstanceCounts(
+		ClearInstanceCounts(
 			commandBuffer, indirectArgumentsBuffer, batchCount, shadowCascadeCount * batchCount);
 		commandBuffer.BeginSample("VPO Shadow Cull All");
 		var computeShader = shaders.FrustumCullShader;

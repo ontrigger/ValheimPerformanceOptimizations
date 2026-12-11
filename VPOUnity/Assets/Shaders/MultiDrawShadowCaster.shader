@@ -6,7 +6,8 @@
 // culling, which the material sets, the ripple, read per batch, and the alpha
 // test, which _VPO_ALPHATEST adds. A batch's VPO_FLAG_VEGETATION swaps the
 // ripple for VPO/Vegetation's wind and push, so vegetation shares the other
-// casters' multi-draws.
+// casters' multi-draws. Pass 1 draws the same geometry without the shadow
+// biases into the camera's occluder depth; see IndirectRenderer.Occlusion.
 Shader "Hidden/VPO/MultiDrawShadowCaster"
 {
 	Properties
@@ -15,20 +16,7 @@ Shader "Hidden/VPO/MultiDrawShadowCaster"
 	}
 	SubShader
 	{
-		Pass
-		{
-			Name "ShadowCaster"
-			Tags { "LightMode" = "ShadowCaster" }
-			ZWrite On
-			ZTest LEqual
-			Cull [_Cull]
-
-			CGPROGRAM
-			#pragma vertex vert
-			#pragma fragment frag
-			#pragma target 4.5
-			// Set by MultiDrawCasters on the casters of alpha-tested materials.
-			#pragma multi_compile_local __ _VPO_ALPHATEST
+		CGINCLUDE
 			#include "UnityCG.cginc"
 			// ValheimShaderCommon.cginc's normal helpers use UnpackScaleNormal.
 			#include "UnityStandardUtils.cginc"
@@ -38,6 +26,9 @@ Shader "Hidden/VPO/MultiDrawShadowCaster"
 
 			// See VPOShadowShift in VPOIndirect.cginc.
 			float4 _VPOShadowLightOrigin;
+			// The occluder depth pass's view-projection, with the GPU projection
+			// for rendering into a texture.
+			float4x4 _VPOOccluderViewProjection;
 
 			// Batch flags; must match MultiDrawCasters.
 			#define VPO_ALPHA_CLAMP_UV 1u
@@ -98,7 +89,9 @@ Shader "Hidden/VPO/MultiDrawShadowCaster"
 				return parameters;
 			}
 
-			Varyings vert(uint vertexID : SV_VertexID, VPO_MULTI_DRAW_VISIBLE_INDEX(visibleIndex))
+			// occluderDepth: the occluder depth pass, which projects with
+			// _VPOOccluderViewProjection and leaves the shadow biases out.
+			Varyings CasterVertex(uint vertexID, uint visibleIndex, bool occluderDepth)
 			{
 				VPOMultiDrawVertex vertex = VPOLoadMultiDrawVertex(vertexID, visibleIndex);
 				VPOMultiDrawCasterParameters batch = vertex.batchParameters;
@@ -132,7 +125,7 @@ Shader "Hidden/VPO/MultiDrawShadowCaster"
 						* float3(1.0, batch.vertex0.z, 1.0);
 				}
 
-				if (unity_LightShadowBias.z != 0.0)
+				if (!occluderDepth && unity_LightShadowBias.z != 0.0)
 				{
 					float3 worldNormal = normalize(mul(vertex.normal, (float3x3)vertex.worldToObject));
 					float3 worldLight = normalize(UnityWorldSpaceLightDir(worldPosition.xyz));
@@ -142,13 +135,15 @@ Shader "Hidden/VPO/MultiDrawShadowCaster"
 				}
 
 				// After the normal offset, which reads the light's actual position.
-				if (_VPOShadowLightOrigin.w != 0.0)
+				if (!occluderDepth && _VPOShadowLightOrigin.w != 0.0)
 				{
 					worldPosition.xyz += _VPOShadowLightOrigin.xyz - _LightPositionRange.xyz;
 				}
 
 				Varyings output;
-				output.position = UnityApplyLinearShadowBias(mul(UNITY_MATRIX_VP, worldPosition));
+				output.position = occluderDepth
+					? mul(_VPOOccluderViewProjection, worldPosition)
+					: UnityApplyLinearShadowBias(mul(UNITY_MATRIX_VP, worldPosition));
 				#if defined(_VPO_ALPHATEST)
 					VPOMultiDrawCasterTexcoord texcoord = VPOLoadMultiDrawTexcoord(vertexID);
 					// As VPO/Piece and VPO/Standard: an instance's color and UV
@@ -179,6 +174,16 @@ Shader "Hidden/VPO/MultiDrawShadowCaster"
 				return output;
 			}
 
+			Varyings vert(uint vertexID : SV_VertexID, VPO_MULTI_DRAW_VISIBLE_INDEX(visibleIndex))
+			{
+				return CasterVertex(vertexID, visibleIndex, false);
+			}
+
+			Varyings vertOccluderDepth(uint vertexID : SV_VertexID, VPO_MULTI_DRAW_VISIBLE_INDEX(visibleIndex))
+			{
+				return CasterVertex(vertexID, visibleIndex, true);
+			}
+
 			float4 frag(Varyings input) : SV_Target
 			{
 				#if defined(_VPO_ALPHATEST)
@@ -198,6 +203,38 @@ Shader "Hidden/VPO/MultiDrawShadowCaster"
 				#endif
 				return 0;
 			}
+		ENDCG
+
+		Pass
+		{
+			Name "ShadowCaster"
+			Tags { "LightMode" = "ShadowCaster" }
+			ZWrite On
+			ZTest LEqual
+			Cull [_Cull]
+
+			CGPROGRAM
+			#pragma vertex vert
+			#pragma fragment frag
+			#pragma target 4.5
+			// Set by MultiDrawCasters on the casters of alpha-tested materials.
+			#pragma multi_compile_local __ _VPO_ALPHATEST
+			ENDCG
+		}
+
+		Pass
+		{
+			Name "VPOOccluderDepth"
+			ZWrite On
+			ZTest LEqual
+			Cull [_Cull]
+			ColorMask 0
+
+			CGPROGRAM
+			#pragma vertex vertOccluderDepth
+			#pragma fragment frag
+			#pragma target 4.5
+			#pragma multi_compile_local __ _VPO_ALPHATEST
 			ENDCG
 		}
 	}

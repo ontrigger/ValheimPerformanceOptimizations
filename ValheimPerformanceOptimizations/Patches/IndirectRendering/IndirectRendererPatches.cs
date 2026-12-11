@@ -20,6 +20,7 @@ internal static class IndirectRendererPatches
 	private static ConfigEntry<KeyboardShortcut> _toggleShortcut;
 	internal static ConfigEntry<bool> Enabled { get; private set; }
 	internal static ConfigEntry<float> MinimumScreenPercentage { get; private set; }
+	internal static ConfigEntry<bool> OcclusionCulling { get; private set; }
 	internal static ConfigEntry<string> OpaqueAlphaMaterials { get; private set; }
 
 	private static bool _initialized;
@@ -48,6 +49,11 @@ internal static class IndirectRendererPatches
 			"Minimum screen percentage",
 			0.1f,
 			"Skip indirect instances whose projected bounds span less than this percentage of both screen dimensions. Set to 0 to disable.");
+		OcclusionCulling = configFile.Bind(
+			section,
+			"Occlusion culling",
+			true,
+			"Skip indirect instances hidden behind what the camera already drew. Deferred rendering only.");
 		OpaqueAlphaMaterials = configFile.Bind(
 			section,
 			"Opaque alpha materials",
@@ -57,6 +63,8 @@ internal static class IndirectRendererPatches
 		Enabled.SettingChanged += (_, _) => ApplyEnabled();
 		MinimumScreenPercentage.SettingChanged += (_, _) =>
 			VPOIndirectRenderer.Renderer?.SetMinimumScreenFraction(MinimumScreenPercentage.Value * 0.01f);
+		OcclusionCulling.SettingChanged += (_, _) =>
+			VPOIndirectRenderer.Renderer?.SetOcclusionCullingEnabled(OcclusionCulling.Value);
 	}
 
 	[Conditional("DEBUG")]

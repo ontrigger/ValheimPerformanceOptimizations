@@ -13,6 +13,7 @@ public sealed partial class IndirectRenderer
 {
 	private static readonly int ViewsId = Shader.PropertyToID("_Views");
 	private static readonly int ViewCountId = Shader.PropertyToID("_ViewCount");
+	private static readonly int FirstViewId = Shader.PropertyToID("_FirstView");
 	private static readonly int VisibleStrideId = Shader.PropertyToID("_VisibleStride");
 	private static readonly int ViewPositionId = Shader.PropertyToID("_VPOViewPosition");
 
@@ -23,6 +24,7 @@ public sealed partial class IndirectRenderer
 		None = 0,
 		ShadowCastersOnly = 1,
 		ScreenSize = 4,
+		Occlusion = 8,
 	}
 
 	[StructLayout(LayoutKind.Sequential)]
@@ -109,6 +111,7 @@ public sealed partial class IndirectRenderer
 		// views from these slots in the camera's shadow passes, and a relayout
 		// releases buffers they hold. Render attaches them again.
 		DetachShadowCommandBuffers();
+		DetachOcclusionCommandBuffer();
 		// Render repeats these and finds nothing left to do.
 		ApplyMovedInstances();
 		UploadInstanceChanges();
@@ -132,7 +135,7 @@ public sealed partial class IndirectRenderer
 		{
 			ScheduleBatchCull(true);
 			CompleteBatchCull();
-			DispatchViewCull(default, instanceCount, true);
+			DispatchViewCull(null, default, instanceCount);
 		}
 
 		Profiler.EndSample();
@@ -305,35 +308,42 @@ public sealed partial class IndirectRenderer
 	}
 
 	/// <summary>
-	/// Culls the camera (view 0) and the collected views in one pass, or with
-	/// viewsOnly, the collected views alone.
+	/// Culls the camera (view 0) and the collected views in one pass, or
+	/// without a camera, the collected views alone. While occlusion culling is
+	/// active, the camera's view is left to its command buffer.
 	/// </summary>
-	private void DispatchViewCull(Matrix4x4 viewProjectionMatrix, int instanceCount, bool viewsOnly = false)
+	private void DispatchViewCull(Camera camera, Matrix4x4 viewProjectionMatrix, int instanceCount)
 	{
-		var cameraViewCount = viewsOnly ? 0 : 1;
-		var viewCount = cameraViewCount + views.Count;
+		var cullCamera = camera && !occlusionActive;
 		var batchCount = runtimeBatches.Count;
 		// The cascades' draws are reset too; the shadow pass resets them again
-		// before culling them.
-		var clearStart = viewsOnly ? FixedViewCount : 0;
+		// before culling them. The occluder depth reads the camera's.
+		var clearStart = !camera ? FixedViewCount : cullCamera ? 0 : 1;
 		ClearInstanceCounts(
+			null,
 			indirectArgumentsBuffer,
 			clearStart * batchCount,
 			(viewRowCount - clearStart) * batchCount);
 
-		if (viewDataBuffer == null || viewDataBuffer.count < viewCount)
+		// Slot 0 is the camera's view, slot 1 + i views[i].
+		var slotCount = 1 + views.Count;
+		if (viewDataBuffer == null || viewDataBuffer.count < slotCount)
 		{
 			viewDataBuffer?.Release();
 			viewDataBuffer = new GraphicsBuffer(
 				GraphicsBuffer.Target.Structured,
-				Mathf.NextPowerOfTwo(viewCount),
+				Mathf.NextPowerOfTwo(slotCount),
 				Marshal.SizeOf<ViewData>());
 			viewData = new ViewData[viewDataBuffer.count];
 		}
 
-		if (!viewsOnly)
+		if (camera)
 		{
-			var cameraView = new ViewData { LodParameters = cameraLodParameters, ViewIndex = 0, Flags = ViewFlags.ScreenSize, CullingMask = uint.MaxValue };
+			var cameraView = new ViewData
+			{
+				LodParameters = cameraLodParameters, ViewIndex = 0, CullingMask = (uint)camera.cullingMask,
+				Flags = ViewFlags.ScreenSize | (occlusionActive ? ViewFlags.Occlusion : ViewFlags.None),
+			};
 			SetPlanes(ref cameraView, cameraFrustumPlanes);
 			viewData[0] = cameraView;
 		}
@@ -341,44 +351,53 @@ public sealed partial class IndirectRenderer
 		for (var index = 0; index < views.Count; index += 1)
 		{
 			var view = views[index];
-			var data = new ViewData
+			var start = index * ViewPlaneCount;
+			viewData[1 + index] = new ViewData
 			{
 				LodParameters = new Vector4(view.LodOrigin.x, view.LodOrigin.y, view.LodOrigin.z, view.LodScale),
 				Sphere = view.Sphere, ViewIndex = (uint)viewRows[index],
 				Flags = view.ShadowCastersOnly ? ViewFlags.ShadowCastersOnly : ViewFlags.None,
-				CullingMask = !viewsOnly && index < shadowedLightViewMasks.Count
+				CullingMask = camera && index < shadowedLightViewMasks.Count
 					? (uint)shadowedLightViewMasks[index]
 					: uint.MaxValue,
+				Plane0 = viewFrustumPlanes[start], Plane1 = viewFrustumPlanes[start + 1],
+				Plane2 = viewFrustumPlanes[start + 2], Plane3 = viewFrustumPlanes[start + 3],
+				Plane4 = viewFrustumPlanes[start + 4], Plane5 = viewFrustumPlanes[start + 5],
 			};
-			var start = index * ViewPlaneCount;
-			data.Plane0 = viewFrustumPlanes[start];
-			data.Plane1 = viewFrustumPlanes[start + 1];
-			data.Plane2 = viewFrustumPlanes[start + 2];
-			data.Plane3 = viewFrustumPlanes[start + 3];
-			data.Plane4 = viewFrustumPlanes[start + 4];
-			data.Plane5 = viewFrustumPlanes[start + 5];
-			viewData[cameraViewCount + index] = data;
 		}
 
-		viewDataBuffer.SetData(viewData, 0, 0, viewCount);
+		viewDataBuffer.SetData(viewData, 0, 0, slotCount);
+		var firstSlot = cullCamera ? 0 : 1;
+		DispatchViewSlots(null, viewProjectionMatrix, instanceCount, firstSlot, slotCount - firstSlot);
+	}
 
-		var computeShader = shaders.FrustumCullShader;
-		var kernel = shaders.ViewCullKernel;
-		computeShader.SetMatrix(ViewProjectionMatrixId, viewProjectionMatrix);
-		computeShader.SetFloat(MinimumScreenPercentageId, minimumScreenFraction);
-		computeShader.SetInt(InstanceCountId, instanceCount);
-		computeShader.SetInt(BatchCountId, batchCount);
-		computeShader.SetInt(ViewCountId, viewCount);
-		computeShader.SetInt(VisibleStrideId, visibleStride);
-		computeShader.SetBuffer(kernel, ShadowInputInstancesId, gpuInstances.Buffer);
-		computeShader.SetBuffer(kernel, BatchDataId, batchDataBuffer);
-		computeShader.SetBuffer(kernel, CullVisibleInstanceIndicesId, visibleInstanceIndicesBuffer);
-		computeShader.SetBuffer(kernel, IndirectArgumentsId, indirectArgumentsBuffer);
-		computeShader.SetBuffer(kernel, ViewsId, viewDataBuffer);
-		ComputeDispatch.GetDimensions(
-			ComputeDispatch.GetThreadGroupCount(instanceCount, shaders.ViewCullGroupSize),
-			out var dispatchX, out var dispatchY);
-		computeShader.Dispatch(kernel, dispatchX, dispatchY, 1);
+	// Culls slotCount of the views DispatchViewCull uploaded from firstSlot,
+	// into commandBuffer, or at once without one.
+	private void DispatchViewSlots(
+		CommandBuffer commandBuffer,
+		Matrix4x4 viewProjectionMatrix,
+		int instanceCount,
+		int firstSlot,
+		int slotCount)
+	{
+		if (slotCount == 0) { return; }
+
+		var compute = new ComputeKernel(shaders.FrustumCullShader, shaders.ViewCullKernel, commandBuffer);
+		compute.SetMatrix(ViewProjectionMatrixId, viewProjectionMatrix);
+		compute.SetFloat(MinimumScreenPercentageId, minimumScreenFraction);
+		compute.SetInt(InstanceCountId, instanceCount);
+		compute.SetInt(BatchCountId, runtimeBatches.Count);
+		compute.SetInt(FirstViewId, firstSlot);
+		compute.SetInt(ViewCountId, slotCount);
+		compute.SetInt(VisibleStrideId, visibleStride);
+		compute.SetBuffer(ShadowInputInstancesId, gpuInstances.Buffer);
+		compute.SetBuffer(BatchDataId, batchDataBuffer);
+		compute.SetBuffer(CullVisibleInstanceIndicesId, visibleInstanceIndicesBuffer);
+		compute.SetBuffer(IndirectArgumentsId, indirectArgumentsBuffer);
+		compute.SetBuffer(ViewsId, viewDataBuffer);
+		// Bound when unused too: the kernel declares it.
+		compute.SetBuffer(DepthPyramidId, GetDepthPyramidBuffer());
+		compute.DispatchThreads(instanceCount, shaders.ViewCullGroupSize);
 	}
 
 	private static void SetPlanes(ref ViewData data, Plane[] planes)

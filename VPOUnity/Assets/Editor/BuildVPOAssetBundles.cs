@@ -26,6 +26,7 @@ public static class BuildVPOAssetBundles
 		Path.Combine("IndirectRendering", "AssetBundles"),
 		"Assets/IndirectRendering/Shaders/PieceFrustumCull.compute",
 		"Assets/IndirectRendering/Shaders/DepthSort.compute",
+		"Assets/IndirectRendering/Shaders/DepthPyramid.compute",
 		"Assets/IndirectRendering/Shaders/ShadowCascadeCapture.shader");
 
 	[MenuItem("VPO/Build Piece Shader Asset Bundle")]

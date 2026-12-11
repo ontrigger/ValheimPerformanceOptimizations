@@ -147,42 +147,36 @@ public sealed partial class IndirectRenderer
 		if (!multiDrawActive || localShadowRows.End == 0) { return; }
 
 		Profiler.BeginSample("LocalMultiDrawPrepare");
-		var computeShader = shaders.FrustumCullShader;
-		var kernel = shaders.PrepareMultiDrawArgumentsKernel;
-		computeShader.SetBuffer(kernel, MultiDrawBatchesId, multiDrawCasters.BatchBuffer);
-		computeShader.SetBuffer(kernel, MultiDrawArgumentsId, multiDrawArgumentsBuffer);
-		computeShader.SetBuffer(kernel, MultiDrawCountsId, multiDrawCountsBuffer);
-		computeShader.SetBuffer(kernel, IndirectArgumentsId, indirectArgumentsBuffer);
-		computeShader.SetBuffer(kernel, BatchDataId, batchDataBuffer);
-		computeShader.SetInt(MultiDrawBatchCountId, multiDrawCasters.BatchCount);
-		computeShader.SetInt(MultiDrawGroupCountId, multiDrawCasters.Groups.Count);
-		computeShader.SetInt(MultiDrawFirstViewId, FixedViewCount);
-		computeShader.SetInt(BatchCountId, runtimeBatches.Count);
-		computeShader.Dispatch(kernel, localShadowRows.End, 1, 1);
+		PrepareMultiDrawArguments(null, FixedViewCount, localShadowRows.End);
 		Profiler.EndSample();
 	}
 
-	// The dispatch runs outside a render pass, so a shadow map pass splits where
-	// it is recorded.
-	private void RecordCascadeMultiDrawPrepare(CommandBuffer commandBuffer)
+	// Fills the multi-draw rows of viewCount views from firstView, and makes
+	// them visible to the multi-draws. The dispatch runs outside a render pass,
+	// so a shadow map pass splits where it is recorded. A recording holds the
+	// caster set and batch count; a change of either re-records.
+	private void RecordMultiDrawPrepare(CommandBuffer commandBuffer, int firstView, int viewCount)
 	{
-		var computeShader = shaders.FrustumCullShader;
-		var kernel = shaders.PrepareMultiDrawArgumentsKernel;
 		commandBuffer.BeginSample("VPO Prepare Multi-Draw Arguments");
-		commandBuffer.SetComputeBufferParam(computeShader, kernel, MultiDrawBatchesId, multiDrawCasters.BatchBuffer);
-		commandBuffer.SetComputeBufferParam(computeShader, kernel, MultiDrawArgumentsId, multiDrawArgumentsBuffer);
-		commandBuffer.SetComputeBufferParam(computeShader, kernel, MultiDrawCountsId, multiDrawCountsBuffer);
-		commandBuffer.SetComputeBufferParam(computeShader, kernel, IndirectArgumentsId, indirectArgumentsBuffer);
-		commandBuffer.SetComputeBufferParam(computeShader, kernel, BatchDataId, batchDataBuffer);
-		// These are fixed for a recording; a caster set, batch count or cascade
-		// count change re-records.
-		commandBuffer.SetComputeIntParam(computeShader, MultiDrawBatchCountId, multiDrawCasters.BatchCount);
-		commandBuffer.SetComputeIntParam(computeShader, MultiDrawGroupCountId, multiDrawCasters.Groups.Count);
-		commandBuffer.SetComputeIntParam(computeShader, MultiDrawFirstViewId, 1);
-		commandBuffer.SetComputeIntParam(computeShader, BatchCountId, runtimeBatches.Count);
-		commandBuffer.DispatchCompute(computeShader, kernel, shadowCascadeCount, 1, 1);
+		PrepareMultiDrawArguments(commandBuffer, firstView, viewCount);
 		RecordMultiDrawBarriers(commandBuffer);
 		commandBuffer.EndSample("VPO Prepare Multi-Draw Arguments");
+	}
+
+	private void PrepareMultiDrawArguments(CommandBuffer commandBuffer, int firstView, int viewCount)
+	{
+		var compute = new ComputeKernel(
+			shaders.FrustumCullShader, shaders.PrepareMultiDrawArgumentsKernel, commandBuffer);
+		compute.SetBuffer(MultiDrawBatchesId, multiDrawCasters.BatchBuffer);
+		compute.SetBuffer(MultiDrawArgumentsId, multiDrawArgumentsBuffer);
+		compute.SetBuffer(MultiDrawCountsId, multiDrawCountsBuffer);
+		compute.SetBuffer(IndirectArgumentsId, indirectArgumentsBuffer);
+		compute.SetBuffer(BatchDataId, batchDataBuffer);
+		compute.SetInt(MultiDrawBatchCountId, multiDrawCasters.BatchCount);
+		compute.SetInt(MultiDrawGroupCountId, multiDrawCasters.Groups.Count);
+		compute.SetInt(MultiDrawFirstViewId, firstView);
+		compute.SetInt(BatchCountId, runtimeBatches.Count);
+		compute.Dispatch(viewCount);
 	}
 
 	// Makes PrepareMultiDrawArguments' writes to the arguments and counts

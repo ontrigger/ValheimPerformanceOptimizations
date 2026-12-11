@@ -17,7 +17,7 @@ public sealed partial class IndirectRenderer
 
 	private GraphicsBuffer depthSortScratchBuffer;
 
-	private void DispatchDepthSortCameraView(Camera camera)
+	private void DepthSortCameraView(CommandBuffer commandBuffer, Camera camera)
 	{
 		var batchCount = runtimeBatches.Count;
 		if (batchCount == 0) { return; }
@@ -27,18 +27,16 @@ public sealed partial class IndirectRenderer
 			Mathf.Log(DepthSortNearDistance, 2f),
 			DepthSortBucketCount / Mathf.Log(far / DepthSortNearDistance, 2f));
 
-		var computeShader = shaders.DepthSortShader;
-		var kernel = shaders.DepthSortCameraViewKernel;
-		computeShader.SetInt(BatchCountId, batchCount);
-		computeShader.SetVector(DepthSortCameraPositionId, camera.transform.position);
-		computeShader.SetVector(DepthSortBucketScaleId, bucketScale);
-		computeShader.SetBuffer(kernel, ShadowInputInstancesId, gpuInstances.Buffer);
-		computeShader.SetBuffer(kernel, BatchDataId, batchDataBuffer);
-		computeShader.SetBuffer(kernel, IndirectArgumentsId, indirectArgumentsBuffer);
-		computeShader.SetBuffer(kernel, CullVisibleInstanceIndicesId, visibleInstanceIndicesBuffer);
-		computeShader.SetBuffer(kernel, DepthSortScratchId, depthSortScratchBuffer);
-		ComputeDispatch.GetDimensions(batchCount, out var dispatchX, out var dispatchY);
-		computeShader.Dispatch(kernel, dispatchX, dispatchY, 1);
+		var compute = new ComputeKernel(shaders.DepthSortShader, shaders.DepthSortCameraViewKernel, commandBuffer);
+		compute.SetInt(BatchCountId, batchCount);
+		compute.SetVector(DepthSortCameraPositionId, camera.transform.position);
+		compute.SetVector(DepthSortBucketScaleId, bucketScale);
+		compute.SetBuffer(ShadowInputInstancesId, gpuInstances.Buffer);
+		compute.SetBuffer(BatchDataId, batchDataBuffer);
+		compute.SetBuffer(IndirectArgumentsId, indirectArgumentsBuffer);
+		compute.SetBuffer(CullVisibleInstanceIndicesId, visibleInstanceIndicesBuffer);
+		compute.SetBuffer(DepthSortScratchId, depthSortScratchBuffer);
+		compute.DispatchGroups(batchCount);
 	}
 
 	private void RecordDepthSortShadowCascades(CommandBuffer commandBuffer)
@@ -65,7 +63,7 @@ public sealed partial class IndirectRenderer
 	}
 
 	// the merged bounds ends up being huge which usually makes unity
-	// put the draw in the middle of the sort which fucks up foliage performance as it ends up 
+	// put the draw in the middle of the sort which fucks up foliage performance as it ends up
 	// rendering super early and not getting early-z by terrain and co
 	// this returns a tiny box in front of the camera at the distance of bounds' nearest point,
 	// so the draw sorts by its nearest instances.

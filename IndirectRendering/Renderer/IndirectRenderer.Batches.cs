@@ -19,6 +19,9 @@ public sealed partial class IndirectRenderer
 
 	// Set on BatchData.VisibleCapacityAndFlags for batches that cast shadows.
 	private const uint ShadowCasterBatchFlag = 0x80000000u;
+	// Set on BatchData.VisibleCapacityAndFlags for batches the camera's
+	// occlusion culling may hide; see IsOccludable.
+	private const uint OccludableBatchFlag = 0x40000000u;
 
 	[StructLayout(LayoutKind.Sequential)]
 	private struct BatchData
@@ -51,6 +54,7 @@ public sealed partial class IndirectRenderer
 		internal Bounds MeshBounds;
 		internal bool ShadowEligible;
 		internal int ShadowCasterPass;
+		internal bool Occludable;
 		internal bool MultiDrawCaster;
 		internal int MultiDrawGroup;
 		internal GraphicsBuffer.IndirectDrawIndexedArgs DrawArguments;
@@ -98,25 +102,7 @@ public sealed partial class IndirectRenderer
 	private const int BatchArgumentWordCount = 4;
 
 	// Resets drawCount draws in arguments from drawStart to their batch's
-	// arguments with no instances, which the culls then count up again.
-	private void ClearInstanceCounts(GraphicsBuffer arguments, int drawStart, int drawCount)
-	{
-		if (drawCount == 0) { return; }
-
-		var computeShader = shaders.FrustumCullShader;
-		var kernel = shaders.ClearInstanceCountsKernel;
-		computeShader.SetBuffer(kernel, ClearArgumentsId, arguments);
-		computeShader.SetBuffer(kernel, BatchArgumentsId, batchArgumentsBuffer);
-		computeShader.SetInt(BatchCountId, runtimeBatches.Count);
-		computeShader.SetInt(ClearDrawStartId, drawStart);
-		computeShader.SetInt(ClearDrawCountId, drawCount);
-		ComputeDispatch.GetDimensions(
-			ComputeDispatch.GetThreadGroupCount(drawCount, shaders.ClearInstanceCountsGroupSize),
-			out var dispatchX, out var dispatchY);
-		computeShader.Dispatch(kernel, dispatchX, dispatchY, 1);
-	}
-
-	private void RecordClearInstanceCounts(
+	private void ClearInstanceCounts(
 		CommandBuffer commandBuffer,
 		GraphicsBuffer arguments,
 		int drawStart,
@@ -124,17 +110,13 @@ public sealed partial class IndirectRenderer
 	{
 		if (drawCount == 0) { return; }
 
-		var computeShader = shaders.FrustumCullShader;
-		var kernel = shaders.ClearInstanceCountsKernel;
-		commandBuffer.SetComputeBufferParam(computeShader, kernel, ClearArgumentsId, arguments);
-		commandBuffer.SetComputeBufferParam(computeShader, kernel, BatchArgumentsId, batchArgumentsBuffer);
-		commandBuffer.SetComputeIntParam(computeShader, BatchCountId, runtimeBatches.Count);
-		commandBuffer.SetComputeIntParam(computeShader, ClearDrawStartId, drawStart);
-		commandBuffer.SetComputeIntParam(computeShader, ClearDrawCountId, drawCount);
-		ComputeDispatch.GetDimensions(
-			ComputeDispatch.GetThreadGroupCount(drawCount, shaders.ClearInstanceCountsGroupSize),
-			out var dispatchX, out var dispatchY);
-		commandBuffer.DispatchCompute(computeShader, kernel, dispatchX, dispatchY, 1);
+		var compute = new ComputeKernel(shaders.FrustumCullShader, shaders.ClearInstanceCountsKernel, commandBuffer);
+		compute.SetBuffer(ClearArgumentsId, arguments);
+		compute.SetBuffer(BatchArgumentsId, batchArgumentsBuffer);
+		compute.SetInt(BatchCountId, runtimeBatches.Count);
+		compute.SetInt(ClearDrawStartId, drawStart);
+		compute.SetInt(ClearDrawCountId, drawCount);
+		compute.DispatchThreads(drawCount, shaders.ClearInstanceCountsGroupSize);
 	}
 
 	// Rebuilt when a batch is added or outgrows its visible range, or the
@@ -205,7 +187,8 @@ public sealed partial class IndirectRenderer
 				LocalBoundsCenter = runtimeBatch.MeshBounds.center, VisibleOffset = runtimeBatch.VisibleOffset,
 				LocalBoundsExtents = runtimeBatch.MeshBounds.extents, VisibleCapacityAndFlags
 					= runtimeBatch.VisibleCapacity
-					| (runtimeBatch.ShadowEligible ? ShadowCasterBatchFlag : 0u),
+					| (runtimeBatch.ShadowEligible ? ShadowCasterBatchFlag : 0u)
+					| (runtimeBatch.Occludable ? OccludableBatchFlag : 0u),
 				LayerMask = 1u << runtimeBatch.ShadowRenderParams.layer,
 			};
 			batchVisibleOffsets[batchIndex] = runtimeBatch.VisibleOffset;
@@ -225,6 +208,7 @@ public sealed partial class IndirectRenderer
 		}
 
 		layoutDirty = false;
+		occlusionHistoryValid = false;
 		// Draw v * batchCount + b moves when the batch count changes, and the
 		// shadow recordings size their dispatches by it.
 		if (layoutBatchCount != batchCount)
@@ -297,6 +281,7 @@ public sealed partial class IndirectRenderer
 			Index = runtimeBatches.Count, SubMeshIndex = definition.SubMeshIndex, Mesh = definition.Mesh,
 			MeshBounds = definition.Mesh.bounds, ShadowEligible = definition.HasShadowCasterPass,
 			ShadowCasterPass = definition.RenderParams.material.FindPass("ShadowCaster"),
+			Occludable = IsOccludable(definition.RenderParams.material),
 			DrawArguments = new GraphicsBuffer.IndirectDrawIndexedArgs
 			{
 				indexCountPerInstance = definition.Mesh.GetIndexCount(definition.SubMeshIndex),

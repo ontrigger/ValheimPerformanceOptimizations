@@ -1,0 +1,87 @@
+#pragma kernel BuildDepthPyramid
+
+#pragma use_dxc vulkan
+
+#include "VPODepthPyramid.cginc"
+
+// Builds the camera's farthest-depth pyramid for occlusion culling, four
+// levels per dispatch: each thread reduces a 2x2 block of the level before,
+// and the group reduces its 8x8 results three more times in groupshared memory.
+#define DEPTH_PYRAMID_GROUP_SIZE 8
+
+Texture2D<float> _DepthPyramidSource;
+RWStructuredBuffer<float> _DepthPyramidOutput;
+// The first level a dispatch writes. It reads the level before it, or level 0
+// the depth.
+uint _DepthPyramidFirstLevel;
+
+groupshared float _DepthPyramidTile[DEPTH_PYRAMID_GROUP_SIZE * DEPTH_PYRAMID_GROUP_SIZE];
+
+float LoadDepth(uint2 pixel)
+{
+	uint2 screenSize = (uint2)_DepthPyramidSize.xy;
+	return all(pixel < screenSize) ? _DepthPyramidSource.Load(int3(pixel, 0)) : DEPTH_PYRAMID_NEUTRAL;
+}
+
+float LoadLevel(uint level, uint2 texel)
+{
+	float4 info = _DepthPyramidLevels[level];
+	return all(texel < (uint2)info.yz) ? _DepthPyramidOutput[(uint)info.x + texel.y * (uint)info.y + texel.x] : DEPTH_PYRAMID_NEUTRAL;
+}
+
+void StoreLevel(uint level, uint2 texel, float depth)
+{
+	float4 info = _DepthPyramidLevels[level];
+	if (level < (uint)_DepthPyramidSize.z && all(texel < (uint2)info.yz))
+	{
+		_DepthPyramidOutput[(uint)info.x + texel.y * (uint)info.y + texel.x] = depth;
+	}
+}
+
+// Writes the group's first-level depth, then reduces it into the next three
+// levels.
+void ReduceGroup(uint2 groupId, uint2 groupThreadId, float depth)
+{
+	uint firstLevel = _DepthPyramidFirstLevel;
+	StoreLevel(firstLevel, groupId * DEPTH_PYRAMID_GROUP_SIZE + groupThreadId, depth);
+	_DepthPyramidTile[groupThreadId.y * DEPTH_PYRAMID_GROUP_SIZE + groupThreadId.x] = depth;
+
+	[unroll]
+	for (uint step = 1; step < 4; step += 1)
+	{
+		GroupMemoryBarrierWithGroupSync();
+		uint extent = DEPTH_PYRAMID_GROUP_SIZE >> step;
+		bool active = all(groupThreadId < extent);
+		if (active)
+		{
+			uint index = groupThreadId.y * 2 * DEPTH_PYRAMID_GROUP_SIZE + groupThreadId.x * 2;
+			depth = min(
+				min(_DepthPyramidTile[index], _DepthPyramidTile[index + 1]),
+				min(_DepthPyramidTile[index + DEPTH_PYRAMID_GROUP_SIZE], _DepthPyramidTile[index + DEPTH_PYRAMID_GROUP_SIZE + 1]));
+		}
+
+		// Every read of this step lands before any write.
+		GroupMemoryBarrierWithGroupSync();
+		if (active)
+		{
+			_DepthPyramidTile[groupThreadId.y * DEPTH_PYRAMID_GROUP_SIZE + groupThreadId.x] = depth;
+			StoreLevel(firstLevel + step, groupId * extent + groupThreadId, depth);
+		}
+	}
+}
+
+float LoadSource(uint2 texel)
+{
+	return _DepthPyramidFirstLevel == 0 ? LoadDepth(texel) : LoadLevel(_DepthPyramidFirstLevel - 1, texel);
+}
+
+// Writes _DepthPyramidFirstLevel and the three levels after it.
+[numthreads(DEPTH_PYRAMID_GROUP_SIZE, DEPTH_PYRAMID_GROUP_SIZE, 1)]
+void BuildDepthPyramid(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+	uint2 texel = dispatchThreadId.xy * 2;
+	float depth = min(
+		min(LoadSource(texel), LoadSource(texel + uint2(1, 0))),
+		min(LoadSource(texel + uint2(0, 1)), LoadSource(texel + uint2(1, 1))));
+	ReduceGroup(groupId.xy, groupThreadId.xy, depth);
+}
