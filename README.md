@@ -53,7 +53,7 @@ The full list of changes is in `CHANGELOG.md`.
 
 **The indirect renderer is not always faster than vanilla.** Some scenes can run slower:
 
-* **Dense forests** may see no gain as VPO has a fixed cost that matches vanilla up until about 11k visible instances
+* **Dense forests** may see no gain as VPO has a fixed cost that matches vanilla up until about 11k visible instances. Additionally, occlusion culling also has some overhead that isn't made up by the culling it could do in a forest
 * **Bases with many shadow-casting lights** beyond the vanilla limit get slower the more of those lights are active.
 
 Press **F8** to switch to vanilla rendering at any time if your FPS drops.
