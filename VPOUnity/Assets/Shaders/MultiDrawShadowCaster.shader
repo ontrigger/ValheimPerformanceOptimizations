@@ -102,8 +102,10 @@ Shader "Hidden/VPO/MultiDrawShadowCaster"
 				[branch]
 				if ((batch.flags & VPO_FLAG_VEGETATION) != 0)
 				{
-					// Vanilla displaces in object space and may leave w off 1,
-					// which scales the translation.
+					// The push leaves w off 1. Vanilla keeps the homogeneous
+					// position through the projection, whose divide undoes it;
+					// dropping w instead scales the world translation by it and
+					// throws pushed vertices tens of meters away.
 					float4 objectPosition = float4(vertex.position, 1.0);
 					ValheimVegetationDisplace(
 						objectPosition,
@@ -112,7 +114,8 @@ Shader "Hidden/VPO/MultiDrawShadowCaster"
 						vertex.objectToWorld,
 						vertex.worldToObject,
 						VPOVegetationParameters(batch));
-					worldPosition = float4(mul(vertex.objectToWorld, objectPosition).xyz, 1.0);
+					float4 homogeneousWorld = mul(vertex.objectToWorld, objectPosition);
+					worldPosition = float4(homogeneousWorld.xyz / homogeneousWorld.w, 1.0);
 				}
 				else
 				{
