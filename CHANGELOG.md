@@ -1,3 +1,8 @@
+# Changes in 2.5.1
+
+* Improved shadow rendering performance at dusk and dawn
+* Fixed shrub shadows becoming elongated when the player touches them
+
 # Changes in 2.5.0
 
 * Added 2-pass occlusion culling to the indirect renderer: objects behind walls and other geometry are no longer drawn (new "Occlusion culling" option)

@@ -17,7 +17,7 @@ namespace ValheimPerformanceOptimizations
 	public class ValheimPerformanceOptimizations : BaseUnityPlugin
 	{
 		public const string PluginId = "dev.ontrigger.vpo";
-		public const string PluginVersion = "2.5.0";
+		public const string PluginVersion = "2.5.1";
 
 		public static event Action<ConfigFile, Harmony> OnInitialized;
 
